@@ -33,12 +33,14 @@ namespace AX210WatchClaude
         public double NetMed { get; set; } public double NetP95 { get; set; } public double NetLossPct { get; set; }
         public int Stalls { get; set; } public int Crashes { get; set; } public string Where { get; set; }
         public bool Streaming { get; set; } public string Bluetooth { get; set; }   // 1.0.3: a streaming/VR session; Bluetooth devices connected during it
+        public double OthersMB { get; set; } public double OthersPeak { get; set; } public double RetryPct { get; set; }   // 1.0.4: other devices' traffic; link retries
     }
     public class DriverStat { public double Hours { get; set; } public int Crashes { get; set; } public DateTime FirstSeen { get; set; } public bool BackedUp { get; set; } public bool ViaWindowsUpdate { get; set; } }
 
     public class GameSession
     {
         public string Game; public DateTime Start = DateTime.Now, LastSample = DateTime.Now; public bool PreChecked, Streaming; public string Bluetooth = "";
+        public double OthersMB, OthersPeak; public long Frames, Retries;   // other devices' internet traffic (MB, peak Mbps); this PC's frames sent and retried
         public readonly List<double> Gw = new List<double>(), Net = new List<double>(); public int GwN, GwLost, NetN, NetLost, Stalls;
         public readonly Dictionary<string, double> Where = new Dictionary<string, double>();
     }
@@ -236,7 +238,8 @@ namespace AX210WatchClaude
                     GwMed = PingMonitor.Pct(ses.Gw, 50), GwP95 = PingMonitor.Pct(ses.Gw, 95), GwMax = ses.Gw.Count > 0 ? ses.Gw[ses.Gw.Count - 1] : 0,
                     GwLossPct = ses.GwN == 0 ? 0 : Math.Round(100.0 * ses.GwLost / ses.GwN, 2),
                     NetMed = PingMonitor.Pct(ses.Net, 50), NetP95 = PingMonitor.Pct(ses.Net, 95), NetLossPct = ses.NetN == 0 ? 0 : Math.Round(100.0 * ses.NetLost / ses.NetN, 2),
-                    Stalls = ses.Stalls, Where = where, Streaming = ses.Streaming, Bluetooth = ses.Bluetooth ?? ""
+                    Stalls = ses.Stalls, Where = where, Streaming = ses.Streaming, Bluetooth = ses.Bluetooth ?? "",
+                    OthersMB = Math.Round(ses.OthersMB, 1), OthersPeak = Math.Round(ses.OthersPeak, 1), RetryPct = ses.Frames > 0 ? Math.Round(100.0 * ses.Retries / ses.Frames, 1) : -1
                 };
             }
             lock (StLock)
@@ -249,6 +252,8 @@ namespace AX210WatchClaude
             var text = string.Format("{0:0} min · router {1:0}/{2:0}/{3:0} ms (median/p95/max) · internet {4:0}/{5:0} ms · loss {6:0.#}% · {7} stall{8} · {9} driver crash{10} · {11}",
                 rec.Minutes, rec.GwMed, rec.GwP95, rec.GwMax, rec.NetMed, rec.NetP95, Math.Max(rec.GwLossPct, rec.NetLossPct), rec.Stalls, rec.Stalls == 1 ? "" : "s", rec.Crashes, rec.Crashes == 1 ? "" : "es", where);
             if (!clean && rec.Bluetooth != "") text += " · Bluetooth was connected (" + rec.Bluetooth + "): it shares the Wi-Fi card's antenna, so it can cause lag";
+            if (rec.OthersMB >= 100 || rec.OthersPeak > Cfg.GuardRxMbps) text += string.Format(" · other devices used {0:0} MB (peak {1:0} Mbps)", rec.OthersMB, rec.OthersPeak);
+            if (rec.RetryPct >= 20) text += string.Format(" · {0:0}% of frames needed a retry (a busy or noisy channel)", rec.RetryPct);
             Log.Write("SESSION", ses.Game + ": " + text);
             try
             {
@@ -278,6 +283,10 @@ namespace AX210WatchClaude
             MeshPreGame(c);   // moves to a clearly stronger node on its own, with its own notice
             if (CrashCount(1) > 0) issues.Add("the Wi-Fi driver crashed in the last hour");
             if (UdpInUse >= Cfg.UdpWarnThreshold) issues.Add("network ports are running low");
+            if (TcpLow) issues.Add("TCP ports are running low (" + TcpInUse + " in use; " + TcpTop + ")");
+            double orx = OthersRxMbps, otx = OthersTxMbps;
+            if (orx > Cfg.GuardRxMbps) issues.Add(string.Format("another device on your network is downloading at ~{0:0} Mbps", orx));
+            else if (otx > Cfg.GuardTxMbps) issues.Add(string.Format("another device on your network is uploading at ~{0:0} Mbps", otx));
             if (issues.Count == 0) { Log.Write("GAME", string.Format("Pre-game check for {0}: all clear ({1}, router {2:0}/{3:0} ms)", ses.Game, Describe(c), p.GwP50, p.GwP95)); return; }
             var s = string.Join("; ", issues);
             Log.Write("GAME", "Pre-game check for " + ses.Game + ": " + s);
@@ -531,6 +540,13 @@ namespace AX210WatchClaude
             if (!c.Connected) R("FAIL", "Wi-Fi link", "not connected");
             else R(IsAvoidBssid(c.Bssid) || !ChannelOk(c.Band, c.Channel) ? "FAIL" : c.Band != PreferredBand() && !St.TurboActive ? "WARN" : "OK", "Wi-Fi link", Describe(c) + string.Format(", link {0}/{1} Mbps", c.RxMbps, c.TxMbps));
             if (c.Connected) R(c.Rssi >= -60 ? "OK" : c.Rssi >= -70 ? "WARN" : "FAIL", "Signal", c.Rssi + " dBm");
+            if (c.Connected)
+            {
+                double rp = RetryPct(60);
+                R(LinkExplain == "" ? "INFO" : LinkExplain.Contains("top modulation") ? "OK" : "INFO", "Link speed", c.RxMbps + " Mbps" + (LinkExplain != "" ? " = " + LinkExplain : ""));
+                R(!LinkStatsSupported ? "INFO" : rp < 0 ? "INFO" : rp < 15 ? "OK" : rp < 30 ? "WARN" : "FAIL", "Link retries", !LinkStatsSupported ? "the driver doesn't report retry counts" : rp < 0 ? "not enough traffic in the last minute to tell" :
+                    string.Format("{0:0.#}% of frames needed a retry in the last minute", rp) + (rp >= 15 ? " (a busy or noisy channel, or a weak signal)" : ""));
+            }
 
             var gw = Adapter.Gateway(); var lat = Tests.MeasureMany(new[] { gw, "1.1.1.1", "8.8.8.8" }, 20, 250, Cfg.StallMs);
             R(lat[0].P95 < 20 && lat[0].LossPct < 1 ? "OK" : lat[0].P95 < 50 && lat[0].LossPct < 3 ? "WARN" : "FAIL", "Router ping (20 s)",
@@ -547,7 +563,7 @@ namespace AX210WatchClaude
             else if (ext.Any(b => b.Ssid == home)) R("WARN", "Extender", "broadcasts \"" + home + "\" too, on " + string.Join(", ", ext.Where(b => b.Ssid == home).Select(b => b.Band + " GHz ch " + b.Channel)) + ". Avoided, but renaming its network is the sure fix");
             else if (ext.Count > 0) R("OK", "Extender", "uses its own network name; this PC won't join it");
             else R("INFO", "Extender", "not visible right now" + (InGame ? " (no scans during games)" : ""));
-            if (c.Connected) { int same = bss.Count(b => b.Band == c.Band && b.Channel == c.Channel && b.Ssid != c.Ssid); R(same <= 3 ? "OK" : "WARN", "Channel crowding", same + (same == 1 ? " other network on " : " other networks on ") + c.Band + " GHz ch " + c.Channel); }
+            if (c.Connected) { Conn = Wlan.GetConnection(); foreach (var row in RouterCard()) R(row[0], row[1], row[2]); }   // what the router advertises, graded
             if (c.Connected && c.Band == "5")
             {
                 int dfs; lock (StLock) dfs = St.Incidents.Count(i => i.Kind == "dfs" && i.Time > DateTime.UtcNow.AddDays(-30));
@@ -558,6 +574,12 @@ namespace AX210WatchClaude
             R(btNow == "" ? "OK" : c.Connected && c.Band == "2.4" ? "WARN" : "INFO", "Bluetooth", btNow == "" ? "nothing connected" : btNow + " connected. Bluetooth shares the Wi-Fi card's antenna" + (c.Connected && c.Band == "2.4" ? " and the 2.4 GHz band you're on: expect lag spikes" : "; if games stall with it on, a wired or 2.4 GHz-dongle headset helps") + BtStallNote());
             R(WiredName != null ? "INFO" : "OK", "Connection", (WiredName != null ? "Ethernet in use (" + WiredName + "); Wi-Fi is watched only" : "Wi-Fi carries the internet traffic") + (Metered ? " · metered: data-heavy tests ask first" : ""));
 
+            R(!Cfg.RouterWatch || ReadOnly || !Router.Tried ? "INFO" : !Router.Available ? (RouterLost ? "WARN" : "INFO") : Router.WanStatus != "" && Router.WanStatus != "Connected" ? "FAIL" : "OK", "Router status",
+                RouterStatusText() + (Router.Available && Router.Model != "" ? " (" + Router.Model + ")" : ""));
+            var disc = DisconnectSummary(7); var mine = disc.FirstOrDefault(d => d[1].StartsWith("the app's own")); var shown = disc.Where(d => d != mine).Take(3).ToList(); if (mine != null) shown.Add(mine);
+            R("INFO", "Disconnects (7 days)", shown.Count == 0 ? "none recorded" : string.Join("; ", shown.Select(d => d[0] + "× " + d[1].Replace("Wi-Fi disconnected: ", "").Replace("Wi-Fi couldn't connect: ", "couldn't connect: "))));
+            R("INFO", "6 GHz re-test", SixStatusText());
+            R("INFO", "Sleep and wake", WakeSummary());
             string server; var loc = Upnp.Location(out server);
             if (loc == null) R("WARN", "UPnP", "router didn't answer; peer-to-peer co-op games may get a strict NAT");
             else
@@ -595,6 +617,9 @@ namespace AX210WatchClaude
             var dnsCur = DnsTools.Current(); double dq = dnsCur.Count > 0 ? DnsTools.QueryMs(dnsCur[0], "www.google.com", 1500) : -1;
             R(dq >= 0 && dq < 60 ? "OK" : "WARN", "DNS", (dnsCur.Count == 0 ? "none" : string.Join(", ", dnsCur.Take(2))) + (dq >= 0 ? string.Format(" — {0:0} ms lookup", dq) : " — not answering"));
             CheckUdp(false); R(UdpInUse < Cfg.UdpWarnThreshold ? "OK" : "WARN", "Network ports (UDP)", UdpInUse + " in use" + (UdpTop != "" ? " · " + UdpTop : ""));
+            CheckTcp(); R(TcpLow ? "WARN" : "OK", "Network ports (TCP)", TcpInUse + " in use" + (TcpTop != "" ? " · " + TcpTop : "") + (TcpClosing > 0 ? " · " + TcpClosing + " just closed" : ""));
+            DateTime pe; string pet; lock (StLock) { pe = St.LastPortExhaustion; pet = St.LastPortExhaustionText; }
+            if (pe > DateTime.UtcNow.AddDays(-30)) R("WARN", "Ports ran out", pe.ToLocalTime().ToString("MMM d HH:mm") + " — " + pet);
             int nrpt; lock (StLock) nrpt = St.Incidents.Count(i => i.Kind == "nrpt" && i.Time > DateTime.UtcNow.AddDays(-7));
             bool ts = Process.GetProcessesByName("tailscaled").Length > 0;
             R(nrpt == 0 ? (ts ? "INFO" : "OK") : "WARN", "DNS rules / Tailscale", (nrpt == 0 ? "no DNS-rules errors this week" : nrpt + " DNS-rules errors this week") + (ts ? "; Tailscale service is running" : ""));

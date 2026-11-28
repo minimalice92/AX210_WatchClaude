@@ -257,6 +257,8 @@ namespace AX210WatchClaude
         public Dictionary<string, GameRec> Games { get; set; }
         public List<OutageRec> Outages { get; set; }
         public double LastDownloadMbps { get; set; } public double LastUploadMbps { get; set; }
+        public List<IncidentRec> ConnEvents { get; set; }   // 1.0.4
+        public List<WakeRec> Wakes { get; set; }
     }
 
     partial class Watchdog
@@ -451,6 +453,9 @@ namespace AX210WatchClaude
                 if (held) return;
                 missingSince = vanishCalm = now; vanishStep = 0;
                 Log.Write("CONN", svcDown ? "Windows' Wi-Fi service (WLAN AutoConfig) has stopped" : "The Wi-Fi card has gone from Windows (it stopped responding, or was disabled or removed)");
+                if (!svcDown) lock (StLock)   // the disconnect just before was the card going, not the router
+                    foreach (var d in St.ConnEvents.Where(i => i.Kind == "disconnect" && (DateTime.UtcNow - i.Time).TotalSeconds <= 60 && (i.Title ?? "").Contains("the driver or the router")))
+                        d.Title = "Wi-Fi disconnected: the Wi-Fi card stopped responding, or was disabled or removed";
             }
             WlanServiceDown = svcDown;
             CardMissing = true; cardWasMissing = true;
@@ -550,6 +555,8 @@ namespace AX210WatchClaude
             // same access point (BSSID) on a new channel; a different node of a mesh shares the brand but isn't the same radio
             else if (dropBand == "5" && IsDfs(dropChannel) && c.Connected && c.Band == "5" && c.Channel > 0 && c.Channel != dropChannel && c.Bssid == dropBssid)
             { cause = "the router moved off radar channel " + dropChannel + " to " + c.Channel + " (DFS)"; RecordDfs(dropChannel, c.Channel, true); }
+            else if (c.Connected && c.Bssid == dropBssid && c.Band == dropBand && dropChannel > 0 && c.Channel > 0 && c.Channel != dropChannel && IsHome(c.Ssid))
+            { cause = "the router changed channel (" + dropChannel + " → " + c.Channel + ")"; RecordChannelMove(c.Band, dropChannel, c.Channel, true); }
             lock (StLock) { St.Outages.Add(new OutageRec { Start = since.ToUniversalTime(), Seconds = Math.Round(secs, 1), Cause = cause }); if (St.Outages.Count > 400) St.Outages.RemoveRange(0, St.Outages.Count - 300); }
             cardWasMissing = false;
             if (c.Connected) { lastApBssid = c.Bssid; lastApBand = c.Band; lastApChannel = c.Channel; }
@@ -561,7 +568,11 @@ namespace AX210WatchClaude
         {
             if (downSince != null || !c.Connected || c.Band == "?" || c.Band == "" || c.Channel <= 0) return;   // a drop is labelled when the link comes back
             if ((DateTime.Now - Pinger.LastGwOk).TotalSeconds >= 6 && (DateTime.Now - Pinger.LastNetOk).TotalSeconds >= 6) return;   // nothing answering: this tick may be the start of a drop
-            if (c.Bssid == lastApBssid && lastApBand == "5" && c.Band == "5" && c.Channel != lastApChannel && IsDfs(lastApChannel)) RecordDfs(lastApChannel, c.Channel, false);
+            if (c.Bssid == lastApBssid && c.Band == lastApBand && lastApChannel > 0 && c.Channel != lastApChannel)
+            {
+                if (lastApBand == "5" && IsDfs(lastApChannel)) RecordDfs(lastApChannel, c.Channel, false);
+                else if (IsHome(c.Ssid)) RecordChannelMove(c.Band, lastApChannel, c.Channel, false);   // the router's own channel picker moved it
+            }
             lastApBssid = c.Bssid; lastApBand = c.Band; lastApChannel = c.Channel;
         }
         void RecordDfs(int from, int to, bool dropped)
@@ -940,7 +951,7 @@ namespace AX210WatchClaude
                 json = Json.Pretty(Json.S().Serialize(new BackupFile
                 {
                     App = Paths.App, Version = Program.Version, Exported = DateTime.UtcNow, Config = Cfg, Channels = St.Channels, KnownBands = St.KnownBands, Incidents = St.Incidents,
-                    Sessions = St.Sessions, DriverStats = St.DriverStats, Games = St.Games, Outages = St.Outages, LastDownloadMbps = St.LastDownloadMbps, LastUploadMbps = St.LastUploadMbps
+                    Sessions = St.Sessions, DriverStats = St.DriverStats, Games = St.Games, Outages = St.Outages, LastDownloadMbps = St.LastDownloadMbps, LastUploadMbps = St.LastUploadMbps, ConnEvents = St.ConnEvents, Wakes = St.Wakes
                 }));
             File.WriteAllText(path, json);
             Log.Write("INFO", "Settings and history backed up to " + Path.GetFileName(path));
@@ -979,11 +990,15 @@ namespace AX210WatchClaude
                 s.HistCrashes = Math.Max(s.HistCrashes, kv.Value.HistCrashes); s.HistAssociations = Math.Max(s.HistAssociations, kv.Value.HistAssociations);
             }
             foreach (var kv in b.KnownBands ?? new Dictionary<string, string>()) if (!st.KnownBands.ContainsKey(kv.Key) && kv.Value != null) st.KnownBands[kv.Key] = kv.Value;
-            st.Incidents = st.Incidents.Concat((b.Incidents ?? new List<IncidentRec>()).Where(x => x != null)).GroupBy(x => Ms(x.Time) + "|" + x.Kind + "|" + x.Title).Select(g => g.First()).OrderBy(x => x.Time).ToList();
+            st.Incidents = st.Incidents.Concat((b.Incidents ?? new List<IncidentRec>()).Where(x => x != null && x.Kind != "disconnect" && x.Kind != "connfail")).GroupBy(x => Ms(x.Time) + "|" + x.Kind + "|" + x.Title).Select(g => g.First()).OrderBy(x => x.Time).ToList();
             if (st.Incidents.Count > 500) st.Incidents.RemoveRange(0, st.Incidents.Count - 500);
             st.Sessions = st.Sessions.Concat((b.Sessions ?? new List<SessionRec>()).Where(x => x != null)).GroupBy(x => Ms(x.Start) + "|" + x.Game).Select(g => g.First()).OrderBy(x => x.Start).ToList();
             if (st.Sessions.Count > 120) st.Sessions.RemoveRange(0, st.Sessions.Count - 120);
             st.Outages = st.Outages.Concat((b.Outages ?? new List<OutageRec>()).Where(x => x != null)).GroupBy(x => Ms(x.Start)).Select(g => g.First()).OrderBy(x => x.Start).ToList();
+            st.ConnEvents = st.ConnEvents.Concat((b.ConnEvents ?? new List<IncidentRec>()).Where(x => x != null)).GroupBy(x => Ms(x.Time) + "|" + x.Kind + "|" + x.Detail).Select(g => g.First()).OrderBy(x => x.Time).ToList();
+            if (st.ConnEvents.Count > 400) st.ConnEvents.RemoveRange(0, st.ConnEvents.Count - 400);
+            st.Wakes = st.Wakes.Concat((b.Wakes ?? new List<WakeRec>()).Where(x => x != null)).GroupBy(x => Ms(x.Time)).Select(g => g.First()).OrderBy(x => x.Time).ToList();
+            if (st.Wakes.Count > 40) st.Wakes.RemoveRange(0, st.Wakes.Count - 30);
             if (st.Outages.Count > 300) st.Outages.RemoveRange(0, st.Outages.Count - 300);
             foreach (var kv in b.DriverStats ?? new Dictionary<string, DriverStat>())
             {

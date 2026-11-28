@@ -23,7 +23,7 @@ $fileVersion = (Select-String -Path "$src\AX210_WatchClaude.cs" -Pattern 'Assemb
     /out:"$out\AX210_WatchClaude.exe" /win32manifest:"$src\app.manifest" /win32icon:"$here\assets\app.ico" `
     /resource:"$here\assets\app.ico,AX210WatchClaude.app.ico" `
     /r:"$fw\System.dll" /r:"$fw\System.Core.dll" /r:"$fw\System.Windows.Forms.dll" /r:"$fw\System.Drawing.dll" /r:"$fw\System.Web.Extensions.dll" /r:"$fw\System.ServiceProcess.dll" `
-    "$src\AX210_WatchClaude.cs" "$src\Features.cs" "$src\UI.cs" "$src\Settings.cs" "$src\Setup.cs" "$src\Robust.cs" "$src\Brand.cs"
+    "$src\AX210_WatchClaude.cs" "$src\Features.cs" "$src\UI.cs" "$src\Settings.cs" "$src\Setup.cs" "$src\Robust.cs" "$src\Router.cs" "$src\Beacon.cs" "$src\Reasons.cs" "$src\Brand.cs"
 if ($LASTEXITCODE -ne 0) { throw "App build failed." }
 Write-Host "Built $out\AX210_WatchClaude.exe ($version)"
 if ($AppOnly) { return }

@@ -50,6 +50,20 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | **Power settings** | Wi-Fi power saving at maximum performance, PCIe link power management off, and "allow the computer to turn off this device" off. |
 | **Driver scorecard and rollback** | Tracks crashes per connected hour for each driver version, and keeps a copy of the current driver. If an update turns out worse, it tells you and offers a one-click rollback. Drivers that Windows Update installed on its own are marked as such. |
 
+### Knows your router and your link
+
+| | |
+|---|---|
+| **Other devices' traffic** | Reads your router's own traffic counters over UPnP on your local network, and subtracts this PC's traffic measured at the same moments. When another device downloads or uploads heavily during a game, you get a notice saying so, instead of wondering whether your Wi-Fi is acting up. Session reports show how much other devices used. |
+| **Router restarts and internet drops** | Notices when the router restarted or its internet connection went down, and labels those outages accordingly. Recovery steps don't restart your adapter for a problem on the router's side. |
+| **Router report card** | The checkup grades what your router advertises in its beacons: Wi-Fi generation, channel width, how busy the channel is, security, roaming standards, BSS color and whether game traffic priority reaches it. It marks settings that ISP gateways often lock. |
+| **Router channel moves** | Many routers pick their own channel. When yours moves, the app logs it. A move onto a crash-prone channel gets fixed right away; a move onto a crowded one gets a notice. |
+| **Link health** | A strip above the ping graph shows how many of this PC's frames need retries. The link rate is explained in plain terms, for example "Wi-Fi 6 · 2 streams · 80 MHz · top modulation". After a minute of heavy retries, or a link stuck far below its top speed, the app moves to a clearly better access point of your network if there is one. |
+| **Why Wi-Fi dropped** | Every disconnect and failed connection is classified from Windows' reason codes (the same on any Windows language): the driver, the router, a firmware crash, you or another program, or the app itself. Recovery skips the adapter restart when the router rejects the password. |
+| **6 GHz re-test** | After a driver update and every couple of weeks, while you're away from the PC, it compares 6 GHz with your current band and moves to 6 GHz only if it's clearly better. A one-day trial follows, and it moves back by itself if 6 GHz starts stalling or crashing. Also in the tray menu: *Try 6 GHz*. |
+| **Sleep and wake** | Records how long Wi-Fi takes to come back after each wake. If trouble keeps following wakes, optional changes wait a few minutes after waking. |
+| **Network ports** | Watches for Windows running out of TCP or UDP ports, and names the program holding them. |
+
 ### Handles the unusual
 
 | | |
@@ -86,10 +100,11 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 
 | | |
 |---|---|
-| **Network checkup** | About 25 checks graded OK, WARN or FAIL: link, signal, router and internet ping, IPv6, MTU, extenders, channel crowding, UPnP and NAT type, MAC randomization, power settings, TCP, Wi-Fi Direct, low-latency mode, adapter profile, game priority, driver, DNS, UDP ports, and more. |
+| **While a test runs** | The status banner says which test is running, its current step and about how long is left. |
+| **Network checkup** | About 25 checks graded OK, WARN or FAIL: link, signal, router and internet ping, IPv6, MTU, extenders, the router report card (width, channel load, neighbours, security, roaming), UPnP and NAT type, MAC randomization, power settings, TCP, Wi-Fi Direct, low-latency mode, adapter profile, game priority, driver, DNS, UDP ports, and more. |
 | **Latency test** | 30 s at 4 pings/s to the router, 1.1.1.1 and 8.8.8.8, with percentiles and stalls. |
 | **Speed test** | Download and upload speed, plus latency under load (a bufferbloat grade). |
-| **Band test** | About a minute on each band, scored. The winner becomes your preferred band. |
+| **Band test** | About a minute on each band, scored on pings, loss and stalls, with each band's share of resent frames shown alongside. The ranking becomes your band order: the winner first, then the best fallback. |
 | **Stability test** | 10 minutes of pings plus download bursts, counting crashes, loss and stalls. |
 | **DNS benchmark** | Cloudflare, Google, Quad9, OpenDNS and AdGuard over IPv4 and IPv6. It switches only for a clear win (at least 2 ms and 10% faster). |
 | **History** | Per-channel table (hours, crashes, stalls), game list, game sessions, driver versions, and a full event timeline. |
@@ -144,9 +159,11 @@ Event 7021 is logged at every association. It carries the BSSID (8 bytes before 
 
 Band control uses the Intel driver's own advanced properties:
 
-- `WirelessMode`: 17 = 5 GHz only, 32 = 2.4 GHz only
+- `WirelessMode`: 17 = 5 GHz only, 32 = 2.4 GHz only, 34 = dual band
 - `Is6GhzBandSupported`
-- `RoamingPreferredBandType`
+- `RoamingPreferredBandType`: 2 = prefer 5 GHz, 3 = prefer 6 GHz
+
+The Intel driver only uses 6 GHz in a dual-band Wireless Mode. In 5-only or 2.4-only mode it hears no 6 GHz network at all, even with the 6 GHz band turned on. So the 6 GHz profile is dual band with 6 GHz preferred: it can't lock 5 GHz out the way the 5 GHz profile locks out 6 GHz. If the card settles on another band, the app steers it back to the router's 6 GHz radio, backing off when 6 GHz is too weak to keep.
 
 They are applied with `Set-NetAdapterAdvancedProperty`, and the app verifies the result before keeping it. To steer between access points it calls `WlanConnect` from the Native Wi-Fi API with a desired-BSSID list, so it can pick the router's own radio over an extender that uses the same network name. Low-latency mode uses `WlanSetInterface` (background scan off, streaming mode on). Windows resets both whenever no app holds them.
 </details>
@@ -174,7 +191,7 @@ Only administrators can change the data folder. The settings drive an elevated a
 
 ## Privacy
 
-Everything stays on your PC. There's no telemetry, no account and no cloud service. The only network traffic is what the tests themselves need (pings, DNS queries, the speed test against Cloudflare's speed endpoints, and a UPnP query to your own router), plus a weekly check of this project's latest GitHub release, which you can turn off in Settings. The update check sends nothing about you or your PC.
+Everything stays on your PC. There's no telemetry, no account and no cloud service. The only network traffic is what the tests themselves need (pings, DNS queries, the speed test against Cloudflare's speed endpoints, and a UPnP query to your own router), plus a weekly check of this project's latest GitHub release, which you can turn off in Settings. The update check sends nothing about you or your PC. Reading your router's traffic counters and status uses UPnP on your local network only; you can turn it off in Settings (*Watch the router*).
 
 ## Build from source
 
@@ -190,6 +207,9 @@ You need Visual Studio 2019+ or the Build Tools (for the Roslyn C# compiler and 
 | `src\AX210_WatchClaude.cs` | watchdog core: Wi-Fi API, adapter control, ping monitor, crash decoder, games, DNS, tests, tray |
 | `src\Features.cs` | game sessions, Wi-Fi Direct, driver scorecard/rollback, upload limiter, network checkup |
 | `src\Robust.cs` | card recovery and USB fallback, Ethernet, metered, DFS, mesh, Bluetooth, streaming, laptops, hardware address, updates, backup |
+| `src\Router.cs` | the router over UPnP (traffic, restarts), report card, channel moves, link health, the 6 GHz re-test |
+| `src\Beacon.cs` | what access points advertise in their beacons, and what a link rate means |
+| `src\Reasons.cs` | why Wi-Fi disconnected, sleep and wake, network ports |
 | `src\UI.cs`, `src\Settings.cs`, `src\Setup.cs` | status window, settings, setup assistant, installer hooks |
 | `src\Brand.cs`, `tools\MakeAssets.cs` | the icon and installer artwork, drawn in code |
 | `installer\AX210_WatchClaude.iss` | Inno Setup script |

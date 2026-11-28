@@ -56,6 +56,8 @@ namespace AX210WatchClaude
             if (IsAdmin && o.FixedHardwareAddress && !n.FixedHardwareAddress) ThreadPool.QueueUserWorkItem(_ => { var m = RestoreRandomization("setting turned off"); if (m != "") Log.Write("INFO", m); });
             if (o.FixedHardwareAddress != n.FixedHardwareAddress) { notes.Add(n.FixedHardwareAddress ? "this PC's own hardware address on home networks" : "random hardware address left to Windows"); nextMacCheck = DateTime.Now; }
             if (o.EthernetStandDown != n.EthernetStandDown) { lastWired = DateTime.MinValue; notes.Add("Ethernet stand-down " + (n.EthernetStandDown ? "on" : "off")); }
+            if (o.RouterWatch != n.RouterWatch) notes.Add("router watch " + (n.RouterWatch ? "on" : "off"));
+            if (o.SixRetest != n.SixRetest) notes.Add("6 GHz re-test " + (n.SixRetest ? "on" : "off"));
             if (o.StreamingAsGames != n.StreamingAsGames) notes.Add("streaming and VR " + (n.StreamingAsGames ? "count as games" : "no longer count as games"));
             if (o.MeshHold != n.MeshHold) { if (!n.MeshHold) holdBssid = ""; notes.Add("mesh node hold " + (n.MeshHold ? "on" : "off")); }
             if (o.UpdateCheck != n.UpdateCheck) notes.Add("update check " + (n.UpdateCheck ? "on" : "off"));
@@ -230,7 +232,7 @@ namespace AX210WatchClaude
     {
         readonly Watchdog wd; readonly Theme T; readonly Action<string> onSaved; readonly FlowLayoutPanel flow;
         readonly ToggleSwitch tAuto, tNotify, tDefer, tLowLat, tEnforce, tQos, tWfd, tReports, tGuard, tDns, tUpload, tTurbo, tStartup;
-        readonly ToggleSwitch tUpdate, tWeekly, tMac, tWired, tMesh, tBattery, tStream;
+        readonly ToggleSwitch tUpdate, tWeekly, tMac, tWired, tMesh, tBattery, tStream, tRouter, tSix;
         readonly bool startupWas; readonly Panel foot;
         readonly InputFrame fHome, fOther, fAvoidCh, fAvoidBssid, fQosExes, fGames, fExtra, fIgnore, fTarget;
         readonly NumberField nDwell, nProbe, nQuar, nRx, nTx, nDnsDays, nCap, nTurbo, nStall, nSample, nKeep, nUdp;
@@ -287,6 +289,8 @@ namespace AX210WatchClaude
             wifi.AddRow("Keep adapter settings optimized", "Re-applies the tuned Intel settings if a driver update or anything else changes them.", tEnforce = Tog());
             wifi.AddRow("Use this PC's own hardware address", "Turns off Windows' random hardware address on home networks, so the router always recognizes this PC and its device priority and reservations stick. Wi-Fi reconnects once.", tMac = Tog());
             wifi.AddRow("Step back when Ethernet is in use", "While a cable carries the internet traffic, the watchdog only watches Wi-Fi.", tWired = Tog());
+            wifi.AddRow("Re-test 6 GHz now and then", "After a driver update and every couple of weeks, while you're away from the PC, compares 6 GHz with your current band and moves to it only if it's clearly better. It moves back by itself if 6 GHz starts stalling. Also in the tray menu: Try 6 GHz.", tSix = Tog());
+            wifi.AddRow("Watch the router (UPnP)", "Reads your router's internet traffic and connection status on your local network, to spot other devices' downloads, router restarts and internet drops. Nothing leaves your network.", tRouter = Tog());
             wifi.AddRow("Hold the mesh node during games", "With several access points of the same brand (a mesh), keeps the PC on its strongest one during a game and moves it back if it drifts to a clearly weaker one.", tMesh = Tog());
             wifi.AddRow("Laptops: save power on battery", "On battery, Wi-Fi power saving stays at Windows' normal level, and is lifted only while a game runs. No effect on desktops.", tBattery = Tog());
             wifi.AddRow("Minimum time between band switches", "Stops the watchdog from flip-flopping. Urgent fixes ignore this.", nDwell = Num("minutes"));
@@ -411,7 +415,7 @@ namespace AX210WatchClaude
         {
             tAuto.Checked = c.AutoActions; tNotify.Checked = c.Notifications; tDefer.Checked = c.DeferWhileGaming; fHome.Box.Text = Ui.Rd(c.HomeSsid ?? "");
             fOther.Box.Text = Ui.Rd(J(c.OtherHomeNetworks)); tUpdate.Checked = c.UpdateCheck; tWeekly.Checked = c.WeeklySummary;
-            tMac.Checked = c.FixedHardwareAddress; tWired.Checked = c.EthernetStandDown; tMesh.Checked = c.MeshHold; tBattery.Checked = c.BatteryAware; tStream.Checked = c.StreamingAsGames;
+            tMac.Checked = c.FixedHardwareAddress; tWired.Checked = c.EthernetStandDown; tMesh.Checked = c.MeshHold; tBattery.Checked = c.BatteryAware; tStream.Checked = c.StreamingAsGames; tRouter.Checked = c.RouterWatch; tSix.Checked = c.SixRetest;
             order.Order = c.BandOrder ?? new List<string>(); fAvoidCh.Box.Text = string.Join(", ", c.AvoidChannels5 ?? new List<int>()); fAvoidBssid.Box.Text = Ui.Rd(J(c.AvoidBssids));
             tLowLat.Checked = c.LowLatencyMode; tEnforce.Checked = c.EnforceAdapterProfile;
             nDwell.Raw = c.SwitchDwellMinutes.ToString(); nProbe.Raw = c.ProbePreferredHours.ToString(); nQuar.Raw = c.QuarantineHours.ToString();
@@ -430,7 +434,7 @@ namespace AX210WatchClaude
             var homeName = n.HomeSsid; n.OtherHomeNetworks = Lines(fOther).Where(x => x != homeName).Distinct().ToList();   // SSIDs are case-sensitive
             foreach (var s in n.OtherHomeNetworks.Where(x => System.Text.Encoding.UTF8.GetByteCount(x) > 32)) errs.Add("Other home networks: \"" + s + "\" is longer than a Wi-Fi name can be.");
             n.UpdateCheck = tUpdate.Checked; n.WeeklySummary = tWeekly.Checked;
-            n.FixedHardwareAddress = tMac.Checked; n.EthernetStandDown = tWired.Checked; n.MeshHold = tMesh.Checked; n.BatteryAware = tBattery.Checked; n.StreamingAsGames = tStream.Checked;
+            n.FixedHardwareAddress = tMac.Checked; n.EthernetStandDown = tWired.Checked; n.MeshHold = tMesh.Checked; n.BatteryAware = tBattery.Checked; n.StreamingAsGames = tStream.Checked; n.RouterWatch = tRouter.Checked; n.SixRetest = tSix.Checked;
             n.BandOrder = order.Order;
             var ch = new List<int>();
             foreach (var p in fAvoidCh.Box.Text.Split(new[] { ',', ' ', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))

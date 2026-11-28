@@ -37,7 +37,7 @@ namespace AX210WatchClaude
             };
         }
         static Color C(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
-        public Color Level(int lvl) { return lvl == 0 ? Good : lvl == 1 ? Warn : lvl == 2 ? Bad : Sub; }
+        public Color Level(int lvl) { return lvl == 0 ? Good : lvl == 1 ? Warn : lvl == 2 ? Bad : lvl == 4 ? Accent : Sub; }
     }
 
     static class Ui
@@ -184,7 +184,7 @@ namespace AX210WatchClaude
     {
         public class Row { public string K, V; public Color? C; public bool Bold; }
         readonly string title; List<Row> rows = new List<Row>(); int lastH = -1; public int KeyWidth;
-        public InfoCard(Theme t, string title) : base(t) { this.title = title.ToUpperInvariant(); KeyWidth = Ui.D(112); AutoSize = true; }
+        public InfoCard(Theme t, string title) : base(t) { this.title = title.ToUpperInvariant(); KeyWidth = Ui.D(112); }
         int ValueWidth(int w) { return Math.Max(Ui.D(60), w - Ui.D(15) - KeyWidth - Ui.D(22)); }
         int Measure(int w)
         {
@@ -194,7 +194,7 @@ namespace AX210WatchClaude
         }
         public override Size GetPreferredSize(Size proposed)
         {
-            int w = proposed.Width > 50 && proposed.Width < 10000 ? proposed.Width : Math.Max(Width, Ui.D(300));
+            int w = proposed.Width > 50 && proposed.Width < 10000 ? proposed.Width : Ui.D(300);
             return new Size(w, Measure(w));
         }
         public void SetRows(List<Row> r)
@@ -235,7 +235,8 @@ namespace AX210WatchClaude
             const string gt = "PING · LAST 3 MINUTES";
             TextRenderer.DrawText(g, gt, Ui.CardTitle, new Point(Ui.D(15), Ui.D(12)), T.Sub, TextFormatFlags.NoPadding);
             int stalls10 = wd.Pinger.Stats(600).Stalls; var gts = TextRenderer.MeasureText(g, gt, Ui.CardTitle, Size.Empty, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, string.Format("·   {0} stall{1} ≥{2} ms in the last 10 min", stalls10, stalls10 == 1 ? "" : "s", wd.Cfg.StallMs), Ui.Small,
+            double rp = wd.LinkStatsSupported ? wd.RetryPct(60) : -1;
+            TextRenderer.DrawText(g, string.Format("·   {0} stall{1} ≥{2} ms in the last 10 min{3}", stalls10, stalls10 == 1 ? "" : "s", wd.Cfg.StallMs, rp >= 0 ? string.Format("   ·   frames resent {0:0}% (1 min · top bar)", rp) : ""), Ui.Small,
                 new Point(Ui.D(15) + gts.Width + Ui.D(8), Ui.D(11)), stalls10 > 0 ? T.Warn : T.Sub, TextFormatFlags.NoPadding);
             var legend = new[] { Tuple.Create("Router", T.GraphGw), Tuple.Create("Internet", T.GraphNet), Tuple.Create("Lost packet", T.Bad), Tuple.Create("Stall line", T.Warn) };
             int lx = W - Ui.D(16);
@@ -268,6 +269,16 @@ namespace AX210WatchClaude
             Series(g, data.Where(s => s.Net >= 0).ToList(), s => s.Net, T.GraphNet, X, Y, false, H - B, 3.5);
             Series(g, data.Where(s => s.Gw >= 0).ToList(), s => s.Gw, T.GraphGw, X, Y, true, H - B, 2.5);
             using (var red = new Pen(T.Bad, Ui.D(2))) foreach (var s in data.Where(s => s.Gw == -1 || s.Net == -1)) { float x = X(s.T); g.DrawLine(red, x, H - B - Ui.D(10), x, H - B); }
+            // link retries, one block per sample: green under 15%, amber under 30%, red above
+            var lr = wd.LinkStatsSupported ? wd.LinkRecent(Secs) : new List<Tuple<DateTime, double>>();
+            for (int i = 0; i < lr.Count; i++)
+            {
+                var from = lr[i].Item1.AddSeconds(-6); if (i > 0 && lr[i - 1].Item1 > from) from = lr[i - 1].Item1;   // no block across an idle gap
+                float x0 = Math.Max(L, X(from)), x1 = X(lr[i].Item1);
+                if (x1 <= x0) continue;
+                var col = lr[i].Item2 < 15 ? T.Good : lr[i].Item2 < 30 ? T.Warn : T.Bad;
+                using (var b = new SolidBrush(Color.FromArgb(lr[i].Item2 < 15 ? 90 : 200, col))) g.FillRectangle(b, x0, Tp - Ui.D(7), x1 - x0, Ui.D(4));
+            }
             if (data.Count == 0) TextRenderer.DrawText(g, "collecting…", Ui.Body, new Rectangle(L, Tp, W - L - R, H - Tp - B), T.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
         static void Series(Graphics g, List<PingSample> pts, Func<PingSample, int> sel, Color c, Func<DateTime, float> X, Func<double, float> Y, bool fill, float baseY, double gapSec)
@@ -382,6 +393,14 @@ namespace AX210WatchClaude
         }
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Ui.DarkScroll(this, T.Dark); }
         protected override void OnResize(EventArgs e) { base.OnResize(e); FitLast(); }
+        readonly ToolTip tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 400, ReshowDelay = 200 }; string tipText = "";
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            var it = GetItemAt(e.X, e.Y); var t = it == null ? "" : it.ToolTipText ?? "";   // any column of the row
+            if (t == tipText) return; tipText = t; tip.SetToolTip(this, t);
+        }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); tipText = ""; tip.SetToolTip(this, ""); }
         public void FitLast()
         {
             if (Columns.Count == 0 || !IsHandleCreated) return; int used = 0; for (int i = 0; i < Columns.Count - 1; i++) used += Columns[i].Width;
@@ -460,7 +479,7 @@ namespace AX210WatchClaude
 
             root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(Ui.D(8)), BackColor = T.Bg };
             foreach (var rs in new[] { new RowStyle(SizeType.Absolute, RowHeader), new RowStyle(SizeType.Absolute, RowTiles), new RowStyle(SizeType.Absolute, RowGraph),
-                                       new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.Absolute, RowTabs), new RowStyle(SizeType.Percent, 100) })
+                                       new RowStyle(SizeType.Absolute, Ui.D(220)), new RowStyle(SizeType.Absolute, Ui.D(44)), new RowStyle(SizeType.Absolute, RowTabs), new RowStyle(SizeType.Percent, 100) })
                 root.RowStyles.Add(rs);
 
             header = new HeaderBanner(T) { Dock = DockStyle.Fill };
@@ -468,11 +487,11 @@ namespace AX210WatchClaude
             mRouter = Tile(metrics, 0, "Router ping"); mNet = Tile(metrics, 1, "Internet ping"); mLoss = Tile(metrics, 2, "Packet loss · 60 s");
             mSignal = Tile(metrics, 3, "Signal"); mLink = Tile(metrics, 4, "Link rate"); mTraffic = Tile(metrics, 5, "Traffic now");
             graph = new PingGraphX(T, wd) { Dock = DockStyle.Fill };
-            var info = Grid(3, true);
+            var info = Grid(3, false);   // its height: FitRows
             iConn = new InfoCard(T, "Connection") { Dock = DockStyle.Fill }; iSys = new InfoCard(T, "System") { Dock = DockStyle.Fill }; iGames = new InfoCard(T, "Games") { Dock = DockStyle.Fill };
             info.Controls.Add(iConn, 0, 0); info.Controls.Add(iSys, 1, 0); info.Controls.Add(iGames, 2, 0);
 
-            bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = T.Bg, WrapContents = true, Margin = new Padding(0, Ui.D(2), 0, Ui.D(1)) };
+            bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = false, BackColor = T.Bg, WrapContents = true, Margin = new Padding(0, Ui.D(2), 0, Ui.D(1)) };
             Btn(bar, "", "Network checkup", true, () => app.Checkup());
             Btn(bar, "", "Latency test", false, () => app.Latency());
             Btn(bar, "", "Speed test", false, () => app.Speed());
@@ -490,7 +509,7 @@ namespace AX210WatchClaude
             games = new NiceList(T, new[] { "Game:240", "Executable:280", "Last played:150", "Wi-Fi traffic priority:180" }) { PillColumn = 3 };
             sessions = new NiceList(T, new[] { "Started:96", "Game:140", "Result:90", "Min:48", "Router med / p95 / max:160", "Internet med / p95:130", "Loss %:64", "Stalls:60", "Crashes:68", "Where:220" }) { PillColumn = 2 };
             drivers = new NiceList(T, new[] { "Intel driver:190", "Hours connected:130", "Crashes:90", "Crashes / hour:110", "First seen:120", "Saved copy for rollback:190" }) { PillColumn = 5 };
-            results = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = T.Card, ForeColor = T.Text, Font = Ui.Mono, WordWrap = false, DetectUrls = false, ScrollBars = RichTextBoxScrollBars.Both };
+            results = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = T.Card, ForeColor = T.Text, Font = Ui.Mono, WordWrap = true, DetectUrls = false, ScrollBars = RichTextBoxScrollBars.Vertical };
             results.HandleCreated += (s, e) => Ui.DarkScroll(results, T.Dark);
             pages = new Control[] { events, channels, games, sessions, drivers, results };
             foreach (var p in pages) { p.Visible = p == events; content.Controls.Add(p); }
@@ -503,7 +522,22 @@ namespace AX210WatchClaude
             var timer = new Timer { Interval = 2000 }; timer.Tick += (s, e) => { if (Visible && WindowState != FormWindowState.Minimized) RefreshView(); }; timer.Start();
             FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
             Shown += (s, e) => RefreshView();
+            Resize += (s, e) => FitRows();
             RefreshView(); FitToContent();
+        }
+        /// The info cards' and the button row's heights for the window's current width: they wrap taller when it narrows
+        /// and give the room back when it widens (auto-size panels only ever grew).
+        void FitRows()
+        {
+            if (root == null || bar == null || root.RowStyles.Count < 5) return;
+            int w = root.ClientSize.Width - root.Padding.Horizontal; if (w <= Ui.D(200)) return;
+            int colW = w / 3 - Ui.D(8);
+            int infoH = new[] { iConn, iSys, iGames }.Max(c => c.GetPreferredSize(new Size(colW, 0)).Height) + Ui.D(8);
+            int barH = bar.GetPreferredSize(new Size(w, 0)).Height + bar.Margin.Vertical;
+            bool changed = false;
+            if (Math.Abs(root.RowStyles[3].Height - infoH) > 0.5f) { root.RowStyles[3].SizeType = SizeType.Absolute; root.RowStyles[3].Height = infoH; changed = true; }
+            if (Math.Abs(root.RowStyles[4].Height - barH) > 0.5f) { root.RowStyles[4].SizeType = SizeType.Absolute; root.RowStyles[4].Height = barH; changed = true; }
+            if (changed) root.PerformLayout();
         }
 
         readonly TableLayoutPanel root; readonly FlowLayoutPanel bar;
@@ -527,6 +561,7 @@ namespace AX210WatchClaude
             ClientSize = new Size(w, Math.Min(h, wa.Height - Ui.D(16) - (Height - ClientSize.Height)));
             MinimumSize = new Size(Math.Min(Ui.D(940), wa.Width), Math.Min(Ui.D(620), wa.Height));
             Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + Math.Max(0, (wa.Height - Height) / 2));
+            FitRows();
         }
 
         TableLayoutPanel Grid(int cols, bool autoRow)
@@ -541,6 +576,14 @@ namespace AX210WatchClaude
         static InfoCard.Row R(string k, string v, Color? c = null, bool bold = false) { return new InfoCard.Row { K = k, V = v, C = c, Bold = bold }; }
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Ui.DarkTitle(Handle, T.Dark); }
 
+        static string Clock(TimeSpan t) { if (t < TimeSpan.Zero) t = TimeSpan.Zero; return string.Format("{0}:{1:00}", (int)t.TotalMinutes, t.Seconds); }
+        /// Breaks a long line for a tooltip.
+        static string Wrap(string s, int width)
+        {
+            var sb = new System.Text.StringBuilder(); int col = 0;
+            foreach (var word in s.Split(' ')) { if (col > 0 && col + word.Length > width) { sb.Append('\n'); col = 0; } else if (col > 0) { sb.Append(' '); col++; } sb.Append(word); col += word.Length; }
+            return sb.ToString();
+        }
         Tuple<string, Color> WatchdogPill()
         {
             if (!wd.IsAdmin) return Tuple.Create("Monitor only", T.Warn);
@@ -568,7 +611,16 @@ namespace AX210WatchClaude
             if (wd.Metered) pills.Add(Tuple.Create("Metered", T.Warn));
             var upd = wd.AvailableUpdate; if (upd != null) pills.Add(Tuple.Create("Update " + upd + " available", T.Accent));
             pills.Add(WatchdogPill());
-            header.Set(wd.Level, ht, hs, pills);
+            int lvl = wd.Level;
+            if (wd.TestRunning || wd.Progress != "")
+            {
+                var name = wd.Busy ?? ""; var ends = wd.ProgressEnds; var nowT = DateTime.Now;
+                string when = ends > nowT ? "about " + Clock(ends - nowT) + " left" : ends != DateTime.MinValue ? "finishing…" : "running for " + Clock(nowT - wd.BusySince);
+                hs = (wd.Progress != "" ? wd.Progress + "  ·  " : "") + when + (ht != "" ? "  ·  " + ht : "");   // the connection status moves to the second line
+                ht = name == "" ? "Test running" : name.EndsWith("test") || name.EndsWith("benchmark") ? name + " running" : name;
+                lvl = 4;
+            }
+            header.Set(lvl, ht, hs, pills);
             // tiles
             mRouter.Set(up && p.GwN > 0 ? p.GwP50.ToString("0") : "—", "ms", string.Format("p95 {0:0} · max {1:0} ms", p.GwP95, p.GwMax),
                 !up ? T.Bad : p.GwP95 < 20 && p10.Stalls < 3 ? T.Good : p.GwP95 < 50 ? T.Warn : T.Bad);
@@ -577,8 +629,10 @@ namespace AX210WatchClaude
             mLoss.Set(loss.ToString("0.#"), "%", string.Format("router {0:0.#}% · internet {1:0.#}%", p.GwLossPct, p.NetLossPct), loss == 0 ? T.Good : loss < 2 ? T.Warn : T.Bad);
             int bars = !up ? 0 : c.Rssi >= -55 ? 4 : c.Rssi >= -65 ? 3 : c.Rssi >= -72 ? 2 : 1;
             mSignal.Set(up ? c.Rssi.ToString() : "—", up ? "dBm" : "", up ? string.Format("{0}% quality · {1} GHz ch {2}", c.Quality, c.Band, c.Channel) : "not connected", !up ? T.Bad : bars >= 3 ? T.Good : bars == 2 ? T.Warn : T.Bad, bars);
-            mLink.Set(up ? c.RxMbps.ToString() : "—", up ? "Mbps" : "", up ? string.Format("↓ {0} receive · ↑ {1} send", c.RxMbps, c.TxMbps) : "", up ? T.Accent : T.Faint);
-            mTraffic.Set(wd.RxMbps < 10 ? wd.RxMbps.ToString("0.0") : wd.RxMbps.ToString("0"), "Mbps ↓", string.Format("↑ {0:0.0} Mbps up{1}", wd.TxMbps, wd.St.TurboActive ? " · fast-download mode (6 GHz)" : ""), T.Accent);
+            mLink.Set(up ? c.RxMbps.ToString() : "—", up ? "Mbps" : "", up ? (wd.LinkExplainShort != "" ? wd.LinkExplainShort : string.Format("↓ {0} receive · ↑ {1} send", c.RxMbps, c.TxMbps)) : "", up ? T.Accent : T.Faint);
+            double orx = wd.OthersRxMbps, otx = wd.OthersTxMbps;
+            mTraffic.Set(wd.RxMbps < 10 ? wd.RxMbps.ToString("0.0") : wd.RxMbps.ToString("0"), "Mbps ↓", string.Format("↑ {0:0.0} Mbps up{1}{2}", wd.TxMbps,
+                orx >= 0 ? string.Format(" · others ↓ {0:0.#} ↑ {1:0.#}", orx, otx) : "", wd.St.TurboActive ? " · fast-download mode (6 GHz)" : ""), orx > wd.Cfg.GuardRxMbps || otx > wd.Cfg.GuardTxMbps ? T.Warn : T.Accent);
             graph.Invalidate();
             // cards
             bool badCh = up && c.Band == "5" && wd.Cfg.AvoidChannels5.Contains(c.Channel), onExt = up && wd.IsAvoidBssid(c.Bssid);
@@ -587,7 +641,9 @@ namespace AX210WatchClaude
                 R("Network", (up ? c.Ssid + (wd.IsHome(c.Ssid) || string.IsNullOrEmpty(wd.Cfg.HomeSsid) ? "" : "  ·  not a home network (watching only)") : "—") + (wd.Metered ? "  ·  metered" : "") + (wd.WiredName != null ? "  ·  Ethernet in use" : "")),
                 R("Access point", up ? wd.ApName(c.Bssid) + "  ·  " + c.Bssid : "—", onExt ? (Color?)T.Bad : null),
                 R("Band / channel", up ? c.Band + " GHz · channel " + c.Channel : "—", badCh ? (Color?)T.Bad : null),
-                R("Band mode", !Adapter.CanLockBands ? "not supported by this adapter's driver" : Profiles.Name(wd.St.CurrentMode) + (wd.St.CurrentMode == "6b" ? " (5 GHz allowed)" : "") + "  ·  preferred " + wd.PreferredBand() + " GHz"),
+                R("Router radio", up ? wd.RouterRadioSummary() : "—"),
+                R("Link", up && wd.LinkExplain != "" ? wd.LinkExplain : "—"),
+                R("Band mode", !Adapter.CanLockBands ? "not supported by this adapter's driver" : Profiles.Name(wd.St.CurrentMode) + (Profiles.BandOf(wd.St.CurrentMode) == "6" ? " preferred (5 and 2.4 GHz allowed)" : "") + "  ·  preferred " + wd.PreferredBand() + " GHz"),
                 R("Band order", string.Join("  ›  ", wd.UsableBands.Select(b => b + " GHz"))),
                 R("Avoiding", wd.AvoidSummary()),
                 R("Low-latency mode", ll == "" ? (wd.IsAdmin ? "pending" : "needs admin") : ll, ll.Contains("ON") || ll.Contains("OFF") ? (Color?)T.Warn : null) });
@@ -596,7 +652,8 @@ namespace AX210WatchClaude
                 R(Adapter.IsIntel ? "Intel driver" : "Wi-Fi driver", wd.DriverVersion),
                 R("Driver crashes", c24 + " in 24 h  ·  " + c7 + " in 7 days", c24 > 0 ? (Color?)T.Bad : c7 > 0 ? (Color?)T.Warn : null),
                 R("DNS", string.Join("  ·  ", DnsTools.Current().OrderBy(x => x.Contains(":") ? 1 : 0).Take(4)) + (wd.St.DnsChoice != "" ? "\n" + wd.St.DnsChoice : "")),
-                R("UDP ports in use", wd.UdpInUse + (wd.UdpTop != "" ? "  ·  " + wd.UdpTop : ""), wd.UdpInUse >= wd.Cfg.UdpWarnThreshold ? (Color?)T.Warn : null),
+                R("Router", wd.RouterStatusText(), wd.Router.Available && wd.Router.WanStatus != "" && wd.Router.WanStatus != "Connected" ? (Color?)T.Bad : null),
+                R("Network ports", "UDP " + wd.UdpInUse + " · TCP " + wd.TcpInUse + " in use" + (wd.UdpTop != "" ? "  ·  " + wd.UdpTop : ""), wd.UdpInUse >= wd.Cfg.UdpWarnThreshold || wd.TcpLow ? (Color?)T.Warn : null),
                 R("Watchdog", WatchdogText()) });
             int seen, pri; lock (wd.StLock) { seen = wd.St.Games.Count; pri = wd.St.Games.Values.Count(g => g.Prioritized); }
             var ses = wd.Session; string st = "—";
@@ -611,12 +668,13 @@ namespace AX210WatchClaude
                 R("Game folders", wd.Detector.RootCount + " watched"),
                 R("Games seen", seen + (seen == 1 ? " game" : " games") + "  ·  " + pri + " with Wi-Fi priority") });
             bPause.SetLabel(wd.Paused ? "" : "", wd.Paused ? "Resume" : "Pause 1 h");
+            FitRows();   // after the cards' rows changed
             RefreshLists();
         }
 
         static readonly Dictionary<string, string> TypeNames = new Dictionary<string, string> {
             {"INCIDENT","Crash"}, {"ACTION","Action"}, {"CONN","Connection"}, {"GAME","Game"}, {"SESSION","Session"}, {"DRIVER","Driver"}, {"DNS","DNS"},
-            {"UDP","Ports"}, {"ISP","Internet"}, {"TEST","Test"}, {"ERROR","Error"}, {"START","Start"}, {"INFO","Info"}, {"SUMMARY","Summary"} };
+            {"UDP","Ports"}, {"ISP","Internet"}, {"TEST","Test"}, {"ERROR","Error"}, {"START","Start"}, {"INFO","Info"}, {"SUMMARY","Summary"}, {"ROUTER","Router"}, {"WAKE","Sleep"} };
         Color TypeColor(string t)
         {
             switch (t)
@@ -624,7 +682,7 @@ namespace AX210WatchClaude
                 case "INCIDENT": case "ERROR": return T.Bad;
                 case "ACTION": case "SUMMARY": return T.Accent;
                 case "GAME": case "SESSION": return T.Purple;
-                case "DRIVER": case "DNS": case "UDP": case "ISP": return T.Warn;
+                case "DRIVER": case "DNS": case "UDP": case "ISP": case "ROUTER": return T.Warn;
                 case "START": return T.Good;
                 default: return T.Sub;
             }
@@ -638,7 +696,8 @@ namespace AX210WatchClaude
                 foreach (var r in Log.Recent().Take(300))
                 {
                     string tn; if (!TypeNames.TryGetValue(r[1], out tn)) tn = r[1];
-                    var it = new ListViewItem(new[] { r[0], tn, Ui.Rd(r[2]) }) { Tag = TypeColor(r[1]), ForeColor = r[1] == "INCIDENT" || r[1] == "ERROR" ? T.Bad : T.Text };
+                    var msg = Ui.Rd(r[2]);
+                    var it = new ListViewItem(new[] { r[0], tn, msg }) { Tag = TypeColor(r[1]), ForeColor = r[1] == "INCIDENT" || r[1] == "ERROR" ? T.Bad : T.Text, ToolTipText = msg.Length > 90 ? Wrap(msg, 100) : "" };
                     events.Items.Add(it);
                 }
                 events.EndUpdate(); events.FitLast();
