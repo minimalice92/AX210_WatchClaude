@@ -33,6 +33,7 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | | |
 |---|---|
 | **Band lock** | Keeps the card on one band (5 GHz by default) using Intel's own driver settings, so the router's band-steering can't bounce it around. Band order is configurable (for example 5 › 6 › 2.4 GHz). |
+| **Fallback from evidence** | When the preferred band is unusable, it steps down to the band that has behaved best on your PC: no crash in the last week, then the latest Band test, then stalls per hour. Band test scores and stall rates cover the last 30 days and only count for the card and home network they were measured with. Router outages, and stalls measured on an avoided access point or while Ethernet is in use, are left out. Where there isn't enough data, your band order decides. A working fallback stays in use until your first choice is usable again, except 2.4 GHz, the last resort: once a better-ranked band works again, the app tries it. |
 | **Crash-prone channels** | The setup assistant finds 5 GHz channels that crashed the driver repeatedly on *your* PC. If the router moves onto one, the app switches band and checks back every few hours. |
 | **Automatic quarantine** | Any band/channel that crashes 2 times in 30 minutes, or 5 times in 24 hours, is avoided for 24–72 hours. |
 | **Extender avoidance** | Detects access points that broadcast your network name but aren't your router (a different vendor prefix from the router's). Then it steers to the router's own radio with a targeted connect. |
@@ -45,6 +46,7 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 |---|---|
 | **Live crash decoding** | Watches the Intel driver's event log as it happens. Each crash is decoded to its firmware error (`NMI_INTERRUPT_HOST`, `SYSASSERT`, …) and labelled with the band and channel it hit. |
 | **Recovery ladder** | Pings the router every second and the internet every 2 s. If the link drops: reconnect at 8 s, full reconnect at 30 s, adapter restart at 60 s, roll back to the last setup that worked at 120 s. It tells a Wi-Fi problem apart from an ISP outage. |
+| **Pause** | Monitor only: the app watches and logs, and Windows handles Wi-Fi. Automatic fixes and low-latency mode turn off, and changes made for a running game are undone. If the app's own interrupted restart left the card disabled, it can still turn the card back on. Saved settings such as the band lock stay. The app warns that crash protection is off. Afterwards, recovery starts again from its first step. |
 | **Low-latency mode** | While connected, keeps Windows' background Wi-Fi scans off and "media streaming mode" on, so the card never goes off-channel to scan. |
 | **Tuned adapter profile** | Lowest roaming aggressiveness, no packet coalescing, no MIMO/U-APSD power saving, CTS-to-self, max transmit power. Re-applied after driver updates. |
 | **Power settings** | Wi-Fi power saving at maximum performance, PCIe link power management off, and "allow the computer to turn off this device" off. |
@@ -55,7 +57,7 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | | |
 |---|---|
 | **Other devices' traffic** | Reads your router's own traffic counters over UPnP on your local network, and subtracts this PC's traffic measured at the same moments. When another device downloads or uploads heavily during a game, you get a notice saying so, instead of wondering whether your Wi-Fi is acting up. Session reports show how much other devices used. |
-| **Router restarts and internet drops** | Notices when the router restarted or its internet connection went down, and labels those outages accordingly. Recovery steps don't restart your adapter for a problem on the router's side. |
+| **Router restarts and internet drops** | Notices when the router restarted or its internet connection went down, and labels those outages accordingly. Recovery steps don't restart your adapter for a problem on the router's side. If the card still hears the router but the router isn't passing traffic, the restart waits up to 3 minutes. |
 | **Router report card** | The checkup grades what your router advertises in its beacons: Wi-Fi generation, channel width, how busy the channel is, security, roaming standards, BSS color and whether game traffic priority reaches it. It marks settings that ISP gateways often lock. |
 | **Router channel moves** | Many routers pick their own channel. When yours moves, the app logs it. A move onto a crash-prone channel gets fixed right away; a move onto a crowded one gets a notice. |
 | **Link health** | A strip above the ping graph shows how many of this PC's frames need retries. The link rate is explained in plain terms, for example "Wi-Fi 6 · 2 streams · 80 MHz · top modulation". After a minute of heavy retries, or a link stuck far below its top speed, the app moves to a clearly better access point of your network if there is one. |
@@ -74,7 +76,7 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | **Radar channels (DFS)** | When the router has to leave a radar channel (5 GHz 52–144), the app says so, so you know why Wi-Fi dropped and which channels avoid it. |
 | **Metered connections** | Tests that use a lot of data ask first, and the update check is skipped. |
 | **Random hardware address** | Turns Windows' random hardware address off on your home networks, so the router keeps recognizing the PC. It's put back on uninstall. |
-| **Laptops** | On battery, Wi-Fi power saving stays at Windows' level, except while a game runs. |
+| **Laptops** | On battery, Wi-Fi power saving stays at each power plan's own setting, except while a game runs. Afterwards it's put back on the plan it was changed on, even if the app was closed during the game by a crash or power cut. |
 | **More than one home** | Other networks (a second home, dorm or office) can be managed like the main one. |
 | **Back up and restore** | Exports your settings and history to a file, to restore after a reinstall or on another PC. |
 | **Update notice and weekly summary** | Checks GitHub once a week for a new version, and sends a short weekly summary of dropouts, crashes and game sessions. Both can be turned off. |
@@ -86,7 +88,7 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | **Finds your games** | Anything you play from Steam, Battle.net, Epic, Ubisoft, EA, GOG, Xbox, Riot or Roblox folders, including games installed later, plus about 40 popular online games by name. A program only counts once it has been in the foreground, so background tools never do. |
 | **Game traffic priority** | Tags each game's real-time (UDP) traffic as voice priority (DSCP 46 / WMM voice), so it goes first on the Wi-Fi uplink. Downloads are never prioritized. It's a Windows network policy that never touches the game, so it's anti-cheat safe. |
 | **Waits for your game** | Non-urgent changes wait until the game closes. Urgent fixes, like an active driver crash, still happen. |
-| **Wi-Fi Direct paused** | Pauses the Wi-Fi Direct virtual adapters during games, so the card doesn't leave your channel looking for casting or hotspot devices. |
+| **Wi-Fi Direct paused** | Pauses the Wi-Fi Direct virtual adapters during games, so the card doesn't leave your channel looking for casting or hotspot devices. Afterwards it turns them back on and checks they really are: Windows can bring the second one back a minute or two later, still off, so the app keeps trying until it's on. |
 | **Pre-game check and session reports** | 15 s into each game it checks quietly and only speaks up if something is wrong. When the game closes you get a one-line report: ping, loss, stalls, crashes and where you were connected. |
 | **Download warnings** | Tells you, by program name, when something on the PC downloads or uploads heavily during a game. |
 | **Upload limiter** *(optional)* | Caps non-game uploads just below your line speed so big uploads don't add lag. |
@@ -104,8 +106,9 @@ Windows and the Intel driver have no setting for "stay off that channel", "stay 
 | **Network checkup** | About 25 checks graded OK, WARN or FAIL: link, signal, router and internet ping, IPv6, MTU, extenders, the router report card (width, channel load, neighbours, security, roaming), UPnP and NAT type, MAC randomization, power settings, TCP, Wi-Fi Direct, low-latency mode, adapter profile, game priority, driver, DNS, UDP ports, and more. |
 | **Latency test** | 30 s at 4 pings/s to the router, 1.1.1.1 and 8.8.8.8, with percentiles and stalls. |
 | **Speed test** | Download and upload speed, plus latency under load (a bufferbloat grade). |
-| **Band test** | About a minute on each band, scored on pings, loss and stalls, with each band's share of resent frames shown alongside. The ranking becomes your band order: the winner first, then the best fallback. |
+| **Band test** | About a minute on each band, scored on pings, loss and stalls, with each band's share of resent frames shown alongside. The scores help choose the fallback band. Your band order doesn't change: if another band wins, the result says how to switch to it. |
 | **Stability test** | 10 minutes of pings plus download bursts, counting crashes, loss and stalls. |
+| **Driver latency test** | For 30 s, it times every driver call (DPCs and interrupts) with a short Windows trace, pings the router at the same time, and names the drivers behind the longest calls. It shows whether a slow ping came with a long driver call. Needs administrator rights, changes no settings, and deletes its trace. The checkup also shows how busy drivers keep the processor around stalls. |
 | **DNS benchmark** | Cloudflare, Google, Quad9, OpenDNS and AdGuard over IPv4 and IPv6. It switches only for a clear win (at least 2 ms and 10% faster). |
 | **History** | Per-channel table (hours, crashes, stalls), game list, game sessions, driver versions, and a full event timeline. |
 | **UDP port watch** | Warns before Windows runs out of UDP ports (Tcpip 4266) and names the app using them. |
@@ -132,7 +135,7 @@ After that it lives in the tray (the Wi-Fi icon by the clock). The icon turns am
 
 > **Why does it need admin rights?** Changing adapter settings, power settings and traffic priority needs them. The installer creates a scheduled task that starts the app with those rights when you sign in, so you never see a UAC prompt after installing. The task also restarts the app within 5 minutes if it ever stops. *Exit* in the tray menu means "off until next sign-in".
 
-**Uninstall** from *Settings → Apps*, like any other app. It asks whether to put your adapter, DNS and power settings back the way they were (on by default) and whether to delete its logs and settings (off by default). The rules it added (game priority, upload limiter) are always removed.
+**Uninstall** from *Settings → Apps*, like any other app. It asks whether to put your adapter, DNS and power settings back the way they were (on by default) and whether to delete its logs and settings (off by default). The rules it added (game priority, upload limiter) are always removed, and Wi-Fi Direct is turned back on. Right after a game, that can take up to 3 minutes, while it waits for Windows to bring the second Wi-Fi Direct adapter back.
 
 ### Compatibility
 
@@ -200,6 +203,7 @@ You need Visual Studio 2019+ or the Build Tools (for the Roslyn C# compiler and 
 ```powershell
 .\build.ps1            # icon + installer art, the app, and dist\AX210_WatchClaude-Setup-<version>.exe
 .\build.ps1 -AppOnly   # just build\AX210_WatchClaude.exe
+.\tests\run.ps1       # the unit tests (without administrator rights; they change nothing on the PC)
 ```
 
 | Source | |
@@ -210,6 +214,9 @@ You need Visual Studio 2019+ or the Build Tools (for the Roslyn C# compiler and 
 | `src\Router.cs` | the router over UPnP (traffic, restarts), report card, channel moves, link health, the 6 GHz re-test |
 | `src\Beacon.cs` | what access points advertise in their beacons, and what a link rate means |
 | `src\Reasons.cs` | why Wi-Fi disconnected, sleep and wake, network ports |
+| `src\Dpc.cs` | driver CPU time (DPCs and interrupts) |
+| `src\DriverLatency.cs` | the driver latency test: its kernel trace, driver names and report |
+| `tests\` | unit tests (`tests\run.ps1`): compiled with the app's own sources, with stand-ins for anything that would change the PC |
 | `src\UI.cs`, `src\Settings.cs`, `src\Setup.cs` | status window, settings, setup assistant, installer hooks |
 | `src\Brand.cs`, `tools\MakeAssets.cs` | the icon and installer artwork, drawn in code |
 | `installer\AX210_WatchClaude.iss` | Inno Setup script |

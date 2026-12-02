@@ -30,6 +30,9 @@ namespace AX210WatchClaude
     {
         public static int Run(string file, string args, int timeoutMs, out string output)
         {
+#if TESTS
+            return Seam.Exe(file, args, out output);   // nothing runs: it's recorded
+#endif
             output = "";
             try
             {
@@ -57,6 +60,9 @@ namespace AX210WatchClaude
         /// The device's problem code (0 = none; 10/43 = failed; 22 = disabled) and whether it's present at all.
         public static void Status(string id, out int code, out bool present)
         {
+#if TESTS
+            code = Seam.PnpCode; present = true; return;
+#endif
             code = 0; present = false; if (string.IsNullOrEmpty(id)) return;
             uint dev; if (CM_Locate_DevNode(out dev, id, 0) != 0) return;   // CR_NO_SUCH_DEVNODE: gone from the bus
             present = true; uint st, prob;
@@ -111,6 +117,9 @@ namespace AX210WatchClaude
         /// gateway while the route to the internet doesn't go out over Wi-Fi.
         public static string Active(Guid wifi)
         {
+#if TESTS
+            return Seam.Cable;
+#endif
             try
             {
                 uint best; if (GetBestInterface(BitConverter.ToUInt32(IPAddress.Parse("1.1.1.1").GetAddressBytes(), 0), out best) != 0) return null;
@@ -329,17 +338,22 @@ namespace AX210WatchClaude
             var v = Adapter.DriverVersion(); lock (driverLock) DriverVersion = v;
             if (v != "?") { lock (StLock) St.LastDriverVersion = v; OnDriverChanged(); }
             Save();
-            if (MayChange) ThreadPool.QueueUserWorkItem(_ => Harden());
+            HardenSoon();
             Log.Write("INFO", "Looking after " + x.Item2 + " from now on (" + why + ")");
         }
 
-        void RobustTick(ConnInfo c, DateTime now)
+        volatile bool onCable;   // a cable carries the traffic, whatever the Ethernet stand-down option says (WiredName follows the option)
+        void CheckCable(DateTime now)
         {
             if ((now - lastWired).TotalSeconds >= 15)
             {
-                lastWired = now; var w = Cfg.EthernetStandDown ? Wired.Active(Adapter.Guid) : null;
-                if (w != WiredName) { Log.Write("CONN", w != null ? "Ethernet carries the internet traffic (" + w + "); Wi-Fi is watched only" : "Ethernet no longer in use; managing Wi-Fi again"); WiredName = w; }
+                lastWired = now; var cable = Wired.Active(Adapter.Guid); onCable = cable != null; var w = Cfg.EthernetStandDown ? cable : null;
+                if (w != WiredName) { Log.Write("CONN", w != null ? "Ethernet carries the internet traffic (" + w + "); Wi-Fi is watched only" : "Ethernet no longer in use; managing Wi-Fi again"); WiredName = w; GameChangesSoon(w != null ? "Ethernet carries the traffic" : "Ethernet no longer in use"); }
             }
+        }
+        void RobustTick(ConnInfo c, DateTime now)
+        {
+            CheckCable(now);
             if ((now - lastCost).TotalSeconds >= 60)
             {
                 lastCost = now; bool m = NetCost.IsMetered();
@@ -375,6 +389,9 @@ namespace AX210WatchClaude
         public volatile bool WlanServiceDown;
         static bool WlanServiceRunning()
         {
+#if TESTS
+            return Seam.ServiceRunning;
+#endif
             try { using (var sc = new System.ServiceProcess.ServiceController("WlanSvc")) return sc.Status == System.ServiceProcess.ServiceControllerStatus.Running; }
             catch { return true; }   // can't tell: assume it's fine
         }
@@ -395,7 +412,7 @@ namespace AX210WatchClaude
                         StandIn = false; Log.Write("INFO", "Wi-Fi adapter found: " + own.Item2);
                         var pid = Adapter.InstanceId; if (pid != "") lock (StLock) if (string.IsNullOrEmpty(St.WifiPnpId)) St.WifiPnpId = pid;
                         EnsureOriginals();   // before anything tunes it
-                        if (missingSince == null) { DriverVersionCheck(); if (MayChange) ThreadPool.QueueUserWorkItem(_ => Harden()); }   // showed up after start-up (a return is handled below)
+                        if (missingSince == null) { DriverVersionCheck(); HardenSoon(); }   // showed up after start-up (a return is handled below)
                     }
                 }
                 else if (missingSince != null)
@@ -468,6 +485,9 @@ namespace AX210WatchClaude
                 return;
             }
             if (held) { vanishCalm = now; return; }   // the clock starts again once they're done, so recovery never interrupts them
+            // paused: watching only, and recovery starts from its first step when actions resume (no step is used up here). The
+            // one exception is a card the app's own cut-off restart left disabled: undoing that is cleaning up after itself.
+            if (PausedOnly) { PausedCardCheck(now, svcDown); return; }
             double calm = (now - vanishCalm).TotalSeconds; int next = vanishStep + 1;
             // its own one-at-a-time guard rather than the shared action lock, which a long user test may be holding
             if (next <= 3 && calm >= (next == 1 ? 25 : next == 2 ? 60 : 75) && Interlocked.CompareExchange(ref vanishRunning, 1, 0) == 0)
@@ -475,6 +495,35 @@ namespace AX210WatchClaude
                 vanishStep = next;   // before the step runs: it may set 9 (disabled)
                 ThreadPool.QueueUserWorkItem(_ => { try { VanishStep(next); } finally { Volatile.Write(ref vanishRunning, 0); } });
             }
+        }
+
+        /// The card is missing while paused (see above): only watches, except for undoing the app's own cut-off restart.
+        void PausedCardCheck(DateTime now, bool svcDown)
+        {
+            vanishCalm = now;
+            if ((now - missingSince.Value).TotalSeconds < 25 || (now - lastDisabledCheck).TotalSeconds < 30) return;
+            lastDisabledCheck = now;
+            if (!svcDown)   // reading its status changes nothing: a disabled card is the user's choice, not a fault
+            {
+                var pid0 = CardId(); int code; bool onBus; Pnp.Status(pid0, out code, out onBus); vanishCode = code > 0 ? code.ToString() : "";
+                if (code == 22 && !reenabledCutOff && Adapter.CutOffRecently(TimeSpan.FromMinutes(5)))
+                {
+                    if (Interlocked.CompareExchange(ref vanishRunning, 1, 0) == 0)
+                        ThreadPool.QueueUserWorkItem(_ => { try { ReenableCutOff(pid0, "Card recovery (paused)"); } catch (Exception ex) { Log.Write("ERROR", "card recovery: " + ex.Message); } finally { Volatile.Write(ref vanishRunning, 0); } });
+                    return;
+                }
+                if (code == 22) { vanishStep = 9; missingCause = "the Wi-Fi card was disabled"; Log.Write("CONN", "The Wi-Fi card is disabled (Device Manager or Network Connections); leaving it alone"); return; }
+            }
+            Note("cardgonepaused", svcDown ? "Windows' Wi-Fi service has stopped" : "Wi-Fi card stopped responding", "Actions are paused, so the app isn't trying to fix it. Click Resume to let it try.", ToolTipIcon.Warning, 60);
+            return;
+        }
+
+        /// Once per outage: enables a card that the app's own cut-off restart left disabled.
+        void ReenableCutOff(string id, string label)
+        {
+            reenabledCutOff = true; string o0; int rc0;
+            using (Adapter.Work()) rc0 = Exe.Run(Exe.Sys("pnputil.exe"), "/enable-device \"" + id + "\"", 60000, out o0);
+            Log.Write("ACTION", label + ": an adapter restart the app had to cut off left the card disabled; enabled it again — " + (rc0 == 0 ? "done" : "didn't work"));
         }
 
         /// 1-2: restart the card (or rescan for it when it's off the bus); 3: tell the user it needs a full power cycle.
@@ -489,9 +538,21 @@ namespace AX210WatchClaude
                     {
                         if (!MayChange) return;
                         string err = null;
+                        
+#if TESTS
+                        Seam.Wifi("start service"); return;
+#endif
                         try { using (var sc = new System.ServiceProcess.ServiceController("WlanSvc")) { sc.Start(); sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(30)); } }
                         catch (Exception ex) { err = ex.InnerException != null ? ex.InnerException.Message : ex.Message; }
                         Log.Write("ACTION", "Recovery " + step + "/2: starting Windows' Wi-Fi service (WLAN AutoConfig) — " + (err == null ? "done" : "didn't work: " + err));
+                        return;
+                    }
+                    if (!MayChange)   // steps 1 and 2 didn't try to start it
+                    {
+                        string why = !CanAct ? "the app isn't running as administrator" : Paused ? "automatic fixes are paused" : "automatic fixes are off";
+                        Log.Write("CONN", "Windows' Wi-Fi service (WLAN AutoConfig) has stopped; the app didn't start it, because " + why);
+                        Note("wlansvc", "Wi-Fi service stopped", "Windows' Wi-Fi service (WLAN AutoConfig) has stopped. The app didn't start it, because " + why +
+                             ". Restarting the PC starts it, or start it in Services.", ToolTipIcon.Error, 0);
                         return;
                     }
                     Log.Write("CONN", "Windows' Wi-Fi service won't stay running");
@@ -505,13 +566,7 @@ namespace AX210WatchClaude
                 {
                     // the app re-enables right after its own adapter restarts (Adapter). One it had to cut off can finish its
                     // "disable" step later: that leftover is the app's doing too. Any other disabled card is the user's choice.
-                    if (MayChange && step < 3 && !reenabledCutOff && Adapter.CutOffRecently(TimeSpan.FromMinutes(5)))
-                    {
-                        reenabledCutOff = true; string o0; int rc0;
-                        using (Adapter.Work()) rc0 = Exe.Run(Exe.Sys("pnputil.exe"), "/enable-device \"" + id + "\"", 60000, out o0);
-                        Log.Write("ACTION", "Card recovery " + step + "/2: an adapter restart the app had to cut off left the card disabled; enabled it again — " + (rc0 == 0 ? "done" : "didn't work"));
-                        return;
-                    }
+                    if ((MayChange || PausedOnly) && step < 3 && !reenabledCutOff && Adapter.CutOffRecently(TimeSpan.FromMinutes(5))) { ReenableCutOff(id, "Card recovery " + step + "/2"); return; }
                     vanishStep = 9; missingCause = "the Wi-Fi card was disabled"; lastDisabledCheck = DateTime.Now; Log.Write("CONN", "The Wi-Fi card is disabled (Device Manager or Network Connections); leaving it alone"); return;   // the user's choice
                 }
                 if (step < 3)
@@ -535,10 +590,10 @@ namespace AX210WatchClaude
         string CardMissingText()
         {
             var code = vanishCode; string pc = code != "" ? " (problem code " + code + ")" : "";
-            if (WlanServiceDown) return "Windows' Wi-Fi service (WLAN AutoConfig) has stopped" + (vanishStep >= 3 ? " and won't stay running — restarting the PC usually fixes it" : MayChange ? " — starting it" : "");
+            if (WlanServiceDown) return "Windows' Wi-Fi service (WLAN AutoConfig) has stopped" + (vanishStep >= 3 ? " and won't stay running — restarting the PC usually fixes it" : MayChange ? " — starting it" : PausedOnly ? " — click Resume to let the app start it" : "");
             if (vanishStep == 9) return "The Wi-Fi card is disabled (Device Manager or Network Connections)";
             if (vanishStep >= 3) return "Wi-Fi card stopped responding" + pc + " — shut down fully (not Restart) to bring it back";
-            return "Wi-Fi card stopped responding" + pc + (MayChange ? " — trying to restart it" : "");
+            return "Wi-Fi card stopped responding" + pc + (MayChange ? " — trying to restart it" : PausedOnly ? " — click Resume to let the app try to restart it" : "");
         }
 
         // ---------- outages: what caused them (radar channel change, card gone)
@@ -625,44 +680,161 @@ namespace AX210WatchClaude
         // ---------- laptops: normal Wi-Fi power saving on battery, lifted while a game runs
         public static bool HasBattery
         {
-            get { try { var s = SystemInformation.PowerStatus.BatteryChargeStatus; return (s & BatteryChargeStatus.NoSystemBattery) == 0 && s != BatteryChargeStatus.Unknown; } catch { return false; } }
+            get {
+#if TESTS
+            return Seam.Battery;
+#endif
+            try { var s = SystemInformation.PowerStatus.BatteryChargeStatus; return (s & BatteryChargeStatus.NoSystemBattery) == 0 && s != BatteryChargeStatus.Unknown; } catch { return false; } }
         }
         static string ActiveScheme()
         {
+#if TESTS
+            return Seam.Plan;
+#endif
             try { using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes")) { var v = k == null ? null : k.GetValue("ActivePowerScheme") as string; return v != null && Regex.IsMatch(v, "^[0-9a-fA-F-]{36}$") ? v : null; } }
             catch { return null; }
         }
-        /// On battery with no game: the user's own value from before the app, else Windows' default for the plan.
-        string BatteryWifiValue()
+        /// On battery with no game, for one power plan, in this order:
+        /// 1. A plan a game lifted that no longer has the game's 0: the user has set it since, so theirs stays.
+        /// 2. A plan a game lifted (in this run, or in one that ended during a game): the value read from it just before.
+        /// 3. The plan the backup was taken on: the user's own value from before the app.
+        /// 4. Any other plan: what's set on it now, the user's own. A 0 counts too (it's "maximum performance", which some
+        ///    users choose), except where the app wrote that 0 itself with battery-aware mode off (BatteryZeroPlans).
+        /// 5. Otherwise Windows' default for the plan.
+        string BatteryWifiValue(string plan = null)
         {
-            string v; bool unknown;
-            lock (StLock) { unknown = St.OriginalsUnknown || St.OriginalSystem.ContainsKey("unknown"); St.OriginalSystem.TryGetValue("wifiDC", out v); }
-            if (!unknown && Regex.IsMatch(v ?? "", "^0x[0-9a-fA-F]+$")) return Convert.ToInt64(v.Substring(2), 16).ToString();
-            var s = ActiveScheme(); var d = s == null ? null : PlanDefault(s, SubWifi, SetWifi, false);
+            string v, backupPlan; bool unknown;
+            lock (StLock) { unknown = St.OriginalsUnknown || St.OriginalSystem.ContainsKey("unknown"); St.OriginalSystem.TryGetValue("wifiDC", out v); St.OriginalSystem.TryGetValue("scheme", out backupPlan); }
+            var s = plan != null && plan != "SCHEME_CURRENT" ? plan : ActiveScheme();
+            bool backupsPlan = s == null || !Regex.IsMatch(backupPlan ?? "", "^[0-9a-fA-F-]{36}$") || string.Equals(s, backupPlan, StringComparison.OrdinalIgnoreCase);
+            bool lifted; string before;
+            lock (batteryLock) { LoadLift(); lifted = s != null && string.Equals(s, liftedPlan, StringComparison.OrdinalIgnoreCase); before = liftedValue; }
+            var now = s == null ? null : PlanBatteryWifiNow(s); bool appZero = s != null && AppZeroed(s);
+            if (lifted && now != null && now != "0") return now;
+            if (lifted && before != null && !(before == "0" && appZero)) return before;
+            if (!unknown && backupsPlan && Regex.IsMatch(v ?? "", "^0x[0-9a-fA-F]+$")) return Convert.ToInt64(v.Substring(2), 16).ToString();
+            if (!lifted && now != null && !(now == "0" && appZero)) return now;
+            return BatteryDefault(s);
+        }
+        /// Plans the app set to 0 itself while battery-aware mode was off: a 0 there isn't the user's choice.
+        bool AppZeroed(string scheme) { lock (StLock) return St.BatteryZeroPlans.Any(x => string.Equals(x, scheme, StringComparison.OrdinalIgnoreCase)); }
+        void NoteZero(string scheme, bool zero)
+        {
+            if (scheme == null || AppZeroed(scheme) == zero) return;
+            lock (StLock) { St.BatteryZeroPlans.RemoveAll(x => string.Equals(x, scheme, StringComparison.OrdinalIgnoreCase)); if (zero) St.BatteryZeroPlans.Add(scheme); }
+            Save();
+        }
+        /// False only when the plan is certainly gone (deleted, or replaced by a vendor tool): a write to it can't work then.
+        static bool PlanExists(string scheme)
+        {
+#if TESTS
+            return Seam.PlansGone == null || !Seam.PlansGone.Contains(scheme);
+#endif
+            if (!Regex.IsMatch(scheme ?? "", "^[0-9a-fA-F-]{36}$")) return true;
+            try { using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + scheme)) if (k != null) return true; }
+            catch { return true; }
+            // no key of its own (a built-in plan may keep its settings elsewhere): ask powercfg, which fails for a plan that doesn't exist
+            string o; return Exe.Run(Exe.Sys("powercfg.exe"), "/query " + scheme + " " + SubWifi + " " + SetWifi, 15000, out o) == 0;
+        }
+        static string BatteryDefault(string scheme)
+        {
+            var d = scheme == null ? null : PlanDefault(scheme, SubWifi, SetWifi, false);
             return d != null ? Convert.ToInt64(d.Substring(2), 16).ToString() : "2";   // 2 = medium power saving, Windows' usual battery value
         }
-        readonly object batteryLock = new object();
-        /// After Harden: the battery value matches whether a game is running right now (Harden reads InGame early, and a
-        /// game boost can land in between).
-        void BatteryReconcile()
+        /// (Under batteryLock.) The lift is saved, so a run that ends during a game (a crash, a power cut) leaves a record, and
+        /// the next run puts that plan's own value back.
+        bool liftLoaded;
+        void LoadLift()
         {
-            lock (batteryLock)
-            {
-                var v = InGame ? "0" : BatteryWifiValue(); string o; var pc = Exe.Sys("powercfg.exe");
-                Exe.Run(pc, "/setdcvalueindex SCHEME_CURRENT " + SubWifi + " " + SetWifi + " " + v, 15000, out o);
-                Exe.Run(pc, "/setactive SCHEME_CURRENT", 15000, out o);
-            }
+            if (liftLoaded) return; liftLoaded = true;
+            lock (StLock) { liftedPlan = St.BatteryLiftPlan; liftedValue = St.BatteryLiftValue; }
+            if (liftedPlan != null) batteryLifted = true;
         }
-        void BatteryGameBoost(bool on, int gen)
+        void SetLift(string plan, string value)
         {
-            if (!HasBattery || !Cfg.BatteryAware || !MayChange) return;
+            liftedPlan = plan; liftedValue = value;
+            lock (StLock) { St.BatteryLiftPlan = plan; St.BatteryLiftValue = value; }
+            Save();
+        }
+        void ClearLift()
+        {
+            if (liftedPlan == null && liftedValue == null) return;
+            liftedPlan = null; liftedValue = null;
+            lock (StLock) { St.BatteryLiftPlan = null; St.BatteryLiftValue = null; }
+            Save();
+        }
+        /// A plan's battery value for Wi-Fi power saving right now: what's set on it, else the plan's default. Null if unknown.
+        static string PlanBatteryWifiNow(string scheme)
+        {
+#if TESTS
+            return Seam.PlanNow(scheme);
+#endif
+            if (!Regex.IsMatch(scheme ?? "", "^[0-9a-fA-F-]{36}$")) return null;
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + scheme + "\\" + SubWifi + "\\" + SetWifi))
+                { var v = k == null ? null : k.GetValue("DCSettingIndex"); if (v != null) return Convert.ToInt64(v).ToString(); }
+            }
+            catch { }
+            var d = PlanDefault(scheme, SubWifi, SetWifi, false); return d == null ? null : Convert.ToInt64(d.Substring(2), 16).ToString();
+        }
+        readonly object batteryLock = new object(); bool? batteryLifted = false;   // (under the lock) lifted for a game by this run of the app; null: the last write failed, so it isn't known
+        string liftedPlan, liftedValue, batteryError = "";   // (under the lock) the power plan it's lifted on, that plan's value just before, and the last failure logged
+        bool BatteryLiftWanted { get { return session != null && MayChange && !Closing; } }
+        /// On exit, after Closing is set: puts the value back now, because nothing is left to do it later.
+        public void BatteryAtExit() { try { BatteryFollow(false); } catch (Exception ex) { Log.Write("ERROR", "battery power saving: " + ex.Message); } }
+        /// After Restore original, which has just set the original value itself: nothing is left to put back.
+        void BatteryForget() { lock (batteryLock) { LoadLift(); batteryLifted = false; ClearLift(); } }
+        /// Null when it worked, else the exit codes. "/setactive SCHEME_CURRENT" applies a change to the plan in use; it never switches plans.
+        static string WriteBattery(string plan, string value)
+        {
+            string o; var pc = Exe.Sys("powercfg.exe");
+            int r1 = Exe.Run(pc, "/setdcvalueindex " + plan + " " + SubWifi + " " + SetWifi + " " + value, 15000, out o), r2 = Exe.Run(pc, "/setactive SCHEME_CURRENT", 15000, out o);
+            return r1 == 0 && r2 == 0 ? null : r1 + "/" + r2;
+        }
+        /// Sets the battery value for the state at the moment it runs (see GameChangesSoon). afterHarden: Harden has just
+        /// written a value that may be out of date, so this writes the right one even if nothing seems to have changed.
+        void BatteryFollow(bool afterHarden)
+        {
+            if (!HasBattery || !CanAct) return;
             lock (batteryLock)
             {
-                if (gen != Volatile.Read(ref wfdGen)) return;   // a later game start/end superseded this one
-                var v = on ? "0" : BatteryWifiValue(); string o; var pc = Exe.Sys("powercfg.exe");
-                Exe.Run(pc, "/setdcvalueindex SCHEME_CURRENT " + SubWifi + " " + SetWifi + " " + v, 15000, out o);
-                Exe.Run(pc, "/setactive SCHEME_CURRENT", 15000, out o);
-                Log.Write("INFO", on ? "Laptop: Wi-Fi power saving on battery lifted while the game runs" : "Laptop: Wi-Fi power saving on battery back to normal", false);
+                LoadLift();
+                if (!Cfg.BatteryAware) { batteryLifted = false; ClearLift(); return; }   // Harden keeps it at full performance then
+                if (liftedPlan != null && !PlanExists(liftedPlan))   // deleted, or replaced by a vendor tool: a write to it would fail every time
+                {
+                    Log.Write("INFO", "Laptop: the power plan a game changed no longer exists, so there's nothing to put back on it", false);
+                    ClearLift(); batteryLifted = false;
+                }
+                var plan = ActiveScheme() ?? "SCHEME_CURRENT"; bool lift = BatteryLiftWanted, changed = lift != batteryLifted;
+                if (!afterHarden && !changed && (!lift || liftedPlan == plan)) return;
+                string error = null;
+                if (!lift && !afterHarden)   // only where it was lifted: the PC may be on another plan by now
+                {
+                    var where = liftedPlan ?? plan;
+                    error = WriteBattery(where, BatteryWifiValue(where)); if (error == null) ClearLift();
+                }
+                else
+                {
+                    // the plan changed during a game (or since a run that ended during one): put the old plan back first
+                    if (liftedPlan != null && liftedPlan != plan) { error = WriteBattery(liftedPlan, BatteryWifiValue(liftedPlan)); if (error == null) ClearLift(); }
+                    if (error == null)
+                    {
+                        // this plan's own value, saved before the write (which can fail after a part of it worked). Harden leaves
+                        // the battery value alone while a game wants it lifted. A 0 the app wrote itself with battery-aware mode off
+                        // is saved as unknown (the backup or Windows' default is used then); any other 0 is the user's choice.
+                        if (lift && liftedPlan != plan) { var own = PlanBatteryWifiNow(plan); SetLift(plan, own == "0" && AppZeroed(plan) ? null : own); }
+                        error = WriteBattery(plan, lift ? "0" : BatteryWifiValue(plan)); if (error == null && !lift) ClearLift();
+                    }
+                }
+                if (error != null)   // it may have partly worked: unknown, so the next event writes it again (the same error is logged once)
+                {
+                    batteryLifted = null;
+                    if (error != batteryError) { batteryError = error; Log.Write("ERROR", "Laptop: couldn't change Wi-Fi power saving on battery (powercfg " + error + "); it's tried again at the next change"); }
+                    return;
+                }
+                batteryError = ""; batteryLifted = lift;
+                if (changed) Log.Write("INFO", lift ? "Laptop: Wi-Fi power saving on battery lifted while the game runs" : "Laptop: Wi-Fi power saving on battery back to normal", false);
             }
         }
 
@@ -773,7 +945,7 @@ namespace AX210WatchClaude
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Wlan.Scan(); Thread.Sleep(3500);
-                var cur = Wlan.GetConnection(); if (!cur.Connected || cur.Bssid != c.Bssid || !InGame) return;
+                var cur = Wlan.GetConnection(); if (!cur.Connected || cur.Bssid != c.Bssid || !InGame || StopForPause("moving to a stronger node")) return;
                 var best = Wlan.GetBssList().Where(b => b.Ssid == c.Ssid && b.Band == c.Band && b.Bssid != c.Bssid && !IsAvoidBssid(b.Bssid) && ChannelOk(b.Band, b.Channel) && b.AgeSeconds <= 10).OrderByDescending(b => b.Rssi).FirstOrDefault();
                 if (best == null || best.Rssi - cur.Rssi < 10) return;
                 string profile = HomeProfile, to = best.Bssid, band = c.Band; int from = cur.Rssi, toRssi = best.Rssi;
@@ -834,11 +1006,15 @@ namespace AX210WatchClaude
             Thread.Sleep(4000);
             var mid = Wlan.GetConnection();   // Windows applies it on the next connection; nudge it only if nothing changed meanwhile
             bool stillOk = !InGame && !Paused && WiredName == null && Cfg.FixedHardwareAddress && MayChange && mid.Connected && mid.Ssid == ssid && mid.Profile == profile;
-            if (stillOk && RandomAddressInUse() == true) Wlan.Connect(profile, null);
+            bool reconnected = false; if (stillOk && RandomAddressInUse() == true) { Wlan.Connect(profile, null); reconnected = true; }
             string why; WaitForBand(band, 40, out why);
             var after = Wlan.GetConnection();
             if (!after.Connected || after.Ssid != ssid) { Log.Write("ACTION", "Random hardware address turned off for " + ssid + " (Wi-Fi moved to another network meanwhile; it applies when it's back)"); return; }
             if (RandomAddressInUse() != true) { Log.Write("ACTION", "Random hardware address turned off for " + ssid + " (it was " + (orig == "daily" ? "changing daily" : "on") + "); now using this PC's own address"); return; }
+            if (!reconnected)   // paused, a game or a cable in the meantime: Windows hasn't applied it yet, so an unchanged address means nothing
+            {
+                Log.Write("ACTION", "Random hardware address turned off for " + ssid + "; it applies the next time Wi-Fi connects"); return;
+            }
             // the setting didn't change the address (something else sets it): put it back and don't try again for a week
             string o2; Exe.Run(Exe.Sys("netsh.exe"), "wlan set profileparameter name=\"" + profile + "\"" + IfArg() + " randomization=" + RandomizationValue(orig), 20000, out o2);
             lock (StLock) { St.OriginalRandomization.Remove(profile); St.MacFixTried[profile] = DateTime.UtcNow; }

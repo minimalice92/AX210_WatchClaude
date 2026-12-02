@@ -32,19 +32,23 @@ namespace AX210WatchClaude
             if (!Same(o.ExtraGameFolders, n.ExtraGameFolders) || !Same(o.IgnoreGameFolders, n.IgnoreGameFolders)) { Detector.Discover(n); notes.Add("game folders re-scanned (" + Detector.RootCount + " watched)"); }
             if (IsAdmin)
             {
-                if (o.QosTagGame != n.QosTagGame || !Same(o.QosAlwaysExes, n.QosAlwaysExes)) { ThreadPool.QueueUserWorkItem(_ => Harden()); notes.Add("game traffic priority " + (n.QosTagGame ? "updated" : "turned off")); }
+                if (o.QosTagGame != n.QosTagGame || !Same(o.QosAlwaysExes, n.QosAlwaysExes)) notes.Add("game traffic priority " + (n.QosTagGame ? "updated" : "turned off") + HardenForSettings(false));
                 if (o.UploadLimiter != n.UploadLimiter || o.UploadCapMbps != n.UploadCapMbps) { ThreadPool.QueueUserWorkItem(_ => ApplyUploadLimiter(true)); notes.Add("upload limiter " + (n.UploadLimiter ? "updated" : "off")); }
-                if (o.SuspendWifiDirectWhileGaming && !n.SuspendWifiDirectWhileGaming) ThreadPool.QueueUserWorkItem(_ => RestoreWifiDirect("setting turned off"));
+                if (o.SuspendWifiDirectWhileGaming != n.SuspendWifiDirectWhileGaming)
+                {
+                    GameChangesSoon(n.SuspendWifiDirectWhileGaming ? "setting turned on" : "setting turned off");
+                    notes.Add("pausing Wi-Fi Direct while gaming " + (n.SuspendWifiDirectWhileGaming ? "on" : "off") + (n.SuspendWifiDirectWhileGaming && InGame && PausedOnly ? " (applies when actions resume)" : ""));
+                }
                 if (o.LowLatencyMode && !n.LowLatencyMode && Wlan.Ok)
                 {
                     Wlan.SetBool(WlanNative.OpBackgroundScan, true); Wlan.SetBool(WlanNative.OpStreamingMode, false);
-                    LowLatencyState = "off (turned off in settings)"; notes.Add("low-latency mode off; Windows scanning back to normal");
+                    lowLatencyHeld = false; LowLatencyState = "off (turned off in settings)"; notes.Add("low-latency mode off; Windows scanning back to normal");
                 }
                 if (!o.LowLatencyMode && n.LowLatencyMode) { LowLatencyState = ""; notes.Add("low-latency mode on"); }
             }
             if (!Same(o.BandOrder, n.BandOrder)) { lock (StLock) St.NextProbe = DateTime.MinValue; notes.Add("band order " + string.Join(" › ", n.BandOrder) + " GHz"); }
-            if (o.AutoActions != n.AutoActions) notes.Add(n.AutoActions ? "automatic fixes on" : "automatic fixes off (monitor only)");
-            if (!o.AutoActions && n.AutoActions && CanAct) ThreadPool.QueueUserWorkItem(_ => Harden());   // the start-up tuning was skipped while it was off
+            if (o.AutoActions != n.AutoActions) { notes.Add(n.AutoActions ? "automatic fixes on" : "automatic fixes off (monitor only)"); GameChangesSoon(n.AutoActions ? "automatic fixes turned on" : "automatic fixes turned off"); RefreshReleasedLabel(); nudge.Set(); }
+            if (!o.AutoActions && n.AutoActions) HardenSoon();   // the start-up tuning was skipped while it was off
             if (o.TurboDownloads != n.TurboDownloads) notes.Add("fast downloads " + (n.TurboDownloads ? "on" : "off"));
             if (!Same(o.OtherHomeNetworks, n.OtherHomeNetworks) || o.HomeSsid != n.HomeSsid)
             {
@@ -52,7 +56,7 @@ namespace AX210WatchClaude
                 notes.Add(hn == 0 ? "no home network set (the next network you connect to becomes it)" : hn == 1 ? "home network set" : hn + " home networks");
                 if (hn > 0) { lock (StLock) St.HistoryImported = false; ThreadPool.QueueUserWorkItem(_ => ImportHistory()); }   // crash history for every home network
             }
-            if (IsAdmin && o.BatteryAware != n.BatteryAware && HasBattery && n.AutoActions) { ThreadPool.QueueUserWorkItem(_ => Harden()); notes.Add("battery power saving " + (n.BatteryAware ? "on" : "off")); }
+            if (IsAdmin && o.BatteryAware != n.BatteryAware && HasBattery && n.AutoActions) notes.Add("battery power saving " + (n.BatteryAware ? "on" : "off") + HardenForSettings(true));
             if (IsAdmin && o.FixedHardwareAddress && !n.FixedHardwareAddress) ThreadPool.QueueUserWorkItem(_ => { var m = RestoreRandomization("setting turned off"); if (m != "") Log.Write("INFO", m); });
             if (o.FixedHardwareAddress != n.FixedHardwareAddress) { notes.Add(n.FixedHardwareAddress ? "this PC's own hardware address on home networks" : "random hardware address left to Windows"); nextMacCheck = DateTime.Now; }
             if (o.EthernetStandDown != n.EthernetStandDown) { lastWired = DateTime.MinValue; notes.Add("Ethernet stand-down " + (n.EthernetStandDown ? "on" : "off")); }
@@ -282,7 +286,7 @@ namespace AX210WatchClaude
             flow.Controls.Add(gen);
 
             var wifi = new SectionCard(T, "Wi-Fi & bands", cardW, Adapter.CanLockBands ? null : "This adapter's driver doesn't support Intel band locking, so band preference and channel avoidance only steer between access points.");
-            wifi.AddRow("Band preference", "The first band is preferred. If it's unusable the watchdog moves down the list, then comes back to the top when it can.", order = new BandOrderEditor(T));
+            wifi.AddRow("Band preference", "The first band is preferred. If it's unusable, the app uses the band that has behaved best here (with too little data, the next in this list), then comes back to the top when it can.", order = new BandOrderEditor(T));
             wifi.AddRow("Avoid 5 GHz channels", "Comma-separated. The setup assistant suggests channels that crashed the driver repeatedly on this PC.", fAvoidCh = Box(false, 32));
             wifi.AddRow("Avoid access points", "One BSSID per line: extenders that broadcast your network name but shouldn't be used.", fAvoidBssid = Box(true, 100));
             wifi.AddRow("Low-latency mode", "Keeps Windows' background Wi-Fi scans off and streaming mode on while connected.", tLowLat = Tog());

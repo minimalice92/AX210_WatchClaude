@@ -52,9 +52,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyDescription("AX210_WatchClaude — Wi-Fi watchdog for gaming")]
 [assembly: System.Reflection.AssemblyCompany("minimalice92")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License")]
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.4")]
+[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.5")]
 
 namespace AX210WatchClaude
 {
@@ -62,7 +62,11 @@ namespace AX210WatchClaude
     static class Paths
     {
         public const string App = "AX210_WatchClaude";
+#if TESTS
+        public static readonly string Data = Seam.Data;   // the test program's own temporary folder
+#else
         public static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), App);
+#endif
         public static string Logs { get { return Path.Combine(Data, "logs"); } }
         public static string Samples { get { return Path.Combine(Data, "samples"); } }
         public static string ConfigFile { get { return Path.Combine(Data, "config.json"); } }
@@ -263,7 +267,7 @@ namespace AX210WatchClaude
         public int HistCrashes { get; set; }
         public int HistAssociations { get; set; }
     }
-    public class IncidentRec { public DateTime Time { get; set; } public string Kind { get; set; } public string Title { get; set; } public string Key { get; set; } public string Detail { get; set; } }
+    public class IncidentRec { public DateTime Time { get; set; } public string Kind { get; set; } public string Title { get; set; } public string Key { get; set; } public string Detail { get; set; } public string Card { get; set; } }   // Card: the card a crash happened on (1.0.5; empty before)
 
     public class State
     {
@@ -276,6 +280,9 @@ namespace AX210WatchClaude
         public Dictionary<string, DateTime> ModeFailedUntil { get; set; } = new Dictionary<string, DateTime>();
         public Dictionary<string, DateTime> ModeFailedSetAt { get; set; } = new Dictionary<string, DateTime>();   // when a failed band switch set the block (1.0.4)
         public Dictionary<string, ChannelStat> Channels { get; set; } = new Dictionary<string, ChannelStat>();
+        /// Time and stalls for ranking fallback bands, apart from Channels (which covers every network and all time): card,
+        /// home network, band|channel and day (UTC), separated by line breaks. Kept for RankDays (1.0.5).
+        public Dictionary<string, ChannelStat> RankStats { get; set; } = new Dictionary<string, ChannelStat>();
         public List<IncidentRec> Incidents { get; set; } = new List<IncidentRec>();
         public DateTime LastDnsBench { get; set; }
         public string DnsChoice { get; set; } = "";
@@ -294,6 +301,9 @@ namespace AX210WatchClaude
         public List<SessionRec> Sessions { get; set; } = new List<SessionRec>();
         public Dictionary<string, DriverStat> DriverStats { get; set; } = new Dictionary<string, DriverStat>();
         public List<string> WifiDirectDisabled { get; set; } = new List<string>();
+        public string BatteryLiftPlan { get; set; }    // laptops: the power plan a game's battery change is on, until it's put back
+        public string BatteryLiftValue { get; set; }   //   and that plan's value from just before
+        public List<string> BatteryZeroPlans { get; set; } = new List<string>();   // plans the app set to 0 with battery-aware mode off
         public bool TurboActive { get; set; }
         public double LastDownloadMbps { get; set; }
         public double LastUploadMbps { get; set; }
@@ -326,6 +336,10 @@ namespace AX210WatchClaude
         public string LastSixResult { get; set; } = "";
         public DateTime SixProbationUntil { get; set; }        // a day's trial after a re-test moved to 6 GHz
         public List<string> SixPrevOrder { get; set; } = new List<string>();   // the band order to go back to if the trial fails
+        public Dictionary<string, double> BandScores { get; set; } = new Dictionary<string, double>();   // the latest Band test (lower is better) (1.0.5)
+        public DateTime BandScoresAt { get; set; }
+        public string BandScoresCard { get; set; } = "";   // the card and home network they were measured with
+        public string BandScoresHome { get; set; } = "";
         public double SixBaselineStalls { get; set; }          // stalls per minute on the old band during the re-test (at one ping a second)
         public double SixTrialMinutes { get; set; }            // minutes actually spent on 6 GHz during the trial
         public double SixTrialOffMinutes { get; set; }         // minutes connected but not on 6 GHz during the trial
@@ -505,6 +519,9 @@ namespace AX210WatchClaude
             {
                 try { var src = (uint)Marshal.ReadInt32(data, 0); var code = (uint)Marshal.ReadInt32(data, 4); var ev = Notification; if (ev != null) ev(src, code); } catch { }
             };
+#if TESTS
+            return;   // no real Wi-Fi card
+#endif
             lock (L) { Open(); var best = Best(List(h)); if (best != null) { iface = best.Item1; desc = best.Item2; ok = true; } }
         }
         void Snap(out IntPtr hh, out Guid g) { lock (L) { hh = h; g = iface; } }
@@ -596,6 +613,9 @@ namespace AX210WatchClaude
         }
         public uint SetBool(int op, bool v)
         {
+#if TESTS
+            return Seam.Wifi("set " + op + "=" + v);
+#endif
             IntPtr hh; Guid g; Snap(out hh, out g); if (hh == IntPtr.Zero) return 6;
             IntPtr p = Marshal.AllocHGlobal(4);
             try { Marshal.WriteInt32(p, v ? 1 : 0); return WlanNative.WlanSetInterface(hh, ref g, op, 4, p, IntPtr.Zero); }
@@ -701,8 +721,18 @@ namespace AX210WatchClaude
             try { return Marshal.PtrToStringUni(x); } finally { WlanNative.WlanFreeMemory(x); }
         }
 
-        public uint Scan() { IntPtr hh; Guid g; Snap(out hh, out g); return ok && hh != IntPtr.Zero ? WlanNative.WlanScan(hh, ref g, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) : 1; }
-        public uint Disconnect() { IntPtr hh; Guid g; Snap(out hh, out g); LastActionAt = DateTime.Now; return ok && hh != IntPtr.Zero ? WlanNative.WlanDisconnect(hh, ref g, IntPtr.Zero) : 1; }
+        public uint Scan()
+        {
+#if TESTS
+            return Seam.Wifi("scan");
+#endif
+            IntPtr hh; Guid g; Snap(out hh, out g); return ok && hh != IntPtr.Zero ? WlanNative.WlanScan(hh, ref g, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) : 1; }
+        public uint Disconnect()
+        {
+#if TESTS
+            return Seam.Wifi("disconnect");
+#endif
+            IntPtr hh; Guid g; Snap(out hh, out g); LastActionAt = DateTime.Now; return ok && hh != IntPtr.Zero ? WlanNative.WlanDisconnect(hh, ref g, IntPtr.Zero) : 1; }
 
         /// Windows' frame counters for the link (the PHY block that's in use): frames sent, retried, failed, acknowledgement failures,
         /// received, bad checksums. Null when the driver doesn't provide them.
@@ -747,6 +777,9 @@ namespace AX210WatchClaude
         /// `fresh`: also break off a connection attempt that's stuck (associating, authenticating…), not only a live link.
         public uint Connect(string profile, IList<string> bssids, bool fresh = false)
         {
+#if TESTS
+            return Seam.Wifi("connect");
+#endif
             IntPtr hh; Guid g; Snap(out hh, out g); if (!ok || hh == IntPtr.Zero || string.IsNullOrEmpty(profile)) return 1;
             LastActionAt = DateTime.Now; Interlocked.Increment(ref Connecting);
             try { return ConnectCore(hh, g, profile, bssids, fresh); }
@@ -860,6 +893,9 @@ namespace AX210WatchClaude
         }
         public static bool Run(string script, int timeoutSec, out string stdout, out string stderr)
         {
+#if TESTS
+            return Seam.Ps(script, out stdout, out stderr);
+#endif
             stdout = ""; stderr = "";
             try
             {
@@ -871,13 +907,38 @@ namespace AX210WatchClaude
                 {
                     var so = p.StandardOutput.ReadToEndAsync(); var se = p.StandardError.ReadToEndAsync();
                     if (!p.WaitForExit(timeoutSec * 1000)) { try { p.Kill(); } catch { } stderr = "timeout"; return false; }
-                    stdout = so.Result; stderr = se.Result;
+                    stdout = so.Result; stderr = CleanErr(se.Result);
                     return p.ExitCode == 0;
                 }
             }
             catch (Exception ex) { stderr = ex.Message; return false; }
         }
         public static string Q(string s) { return "'" + (s ?? "").Replace("'", "''") + "'"; }
+        /// Started this way, PowerShell writes its errors and warnings as XML ("#< CLIXML", then <S S="Error">…</S> pieces),
+        /// and the log showed that XML. This turns it back into the messages: one line per error, without the "At line:"
+        /// and "+ …" detail. Progress and other streams aren't errors, so XML with only those becomes empty. A message ends
+        /// where its detail starts, or where the stream changes (a warning has no detail). In other languages the position
+        /// line isn't "At line:" ("In Zeile:1 Zeichen:1"), so the line just before the first "+" line is taken as it.
+        internal static string CleanErr(string s)
+        {
+            if (string.IsNullOrEmpty(s) || !s.TrimStart().StartsWith("#< CLIXML")) return s ?? "";
+            var errors = new List<string>(); var cur = new List<string>(); string stream = null;
+            Action end = () => { if (cur.Count > 0) errors.Add(string.Join(" ", cur)); cur.Clear(); };
+            foreach (Match m in Regex.Matches(s, "<S S=\"(Error|Warning)\">(.*?)</S>", RegexOptions.Singleline | RegexOptions.IgnoreCase))
+            {
+                var kind = m.Groups[1].Value.ToLowerInvariant(); if (kind != stream) { end(); stream = kind; }
+                var t = Regex.Replace(m.Groups[2].Value, "_x([0-9A-Fa-f]{4})_", x => ((char)Convert.ToInt32(x.Groups[1].Value, 16)).ToString());
+                t = t.Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&apos;", "'").Replace("&amp;", "&");
+                foreach (var l in t.Split('\n').Select(x => x.Trim()).Where(x => x != ""))
+                {
+                    if (l.StartsWith("At line:") || l.StartsWith("At C:")) { end(); continue; }
+                    if (l.StartsWith("+") || l.StartsWith("~")) { if (cur.Count > 1) cur.RemoveAt(cur.Count - 1); end(); continue; }
+                    cur.Add(l);
+                }
+            }
+            end();
+            return string.Join("\n", errors);
+        }
     }
 
     // ---------------------------------------------------------------- adapter settings
@@ -1042,8 +1103,16 @@ namespace AX210WatchClaude
             return r;
         }
         /// Band locking needs the Intel "Wireless Mode" property with 5 GHz-only (17) and 2.4 GHz-only (32) values.
-        public static bool CanLockBands { get { if (!IsIntel) return false; var v = EnumValues("WirelessMode"); return v.Contains("17") && v.Contains("32"); } }
-        public static bool Supports6 { get { return Has("Is6GhzBandSupported"); } }
+        public static bool CanLockBands { get {
+#if TESTS
+            return true;
+#endif
+            if (!IsIntel) return false; var v = EnumValues("WirelessMode"); return v.Contains("17") && v.Contains("32"); } }
+        public static bool Supports6 { get {
+#if TESTS
+            return true;
+#endif
+            return Has("Is6GhzBandSupported"); } }
         /// The keywords this driver has, with values it accepts (enum keywords: the value must be one of its choices).
         public static Dictionary<string, string> Supported(Dictionary<string, string> props)
         {
@@ -1069,6 +1138,9 @@ namespace AX210WatchClaude
         {
             get
             {
+#if TESTS
+            return Seam.Card;
+#endif
                 string ck, v; int g0;
                 lock (initLock) { if (instanceId != null) return instanceId; ck = classKey; g0 = gen; }
                 if (ck == null) return "";
@@ -1084,7 +1156,7 @@ namespace AX210WatchClaude
         sealed class WorkScope : IDisposable { int done; public void Dispose() { if (Interlocked.Exchange(ref done, 1) == 1) return; Interlocked.Exchange(ref lastWorkEndTicks, DateTime.UtcNow.Ticks); Interlocked.Decrement(ref working); } }
         /// Working on the card now, or finished less than `within` ago.
         public static bool WorkedRecently(TimeSpan within) { return Volatile.Read(ref working) > 0 || DateTime.UtcNow.Ticks - Interlocked.Read(ref lastWorkEndTicks) < within.Ticks; }
-        static long cutOffTicks;
+        internal static long cutOffTicks;
         static bool Finished(bool ok, string output) { if (!ok && (output ?? "").IndexOf("timeout", StringComparison.OrdinalIgnoreCase) >= 0) Interlocked.Exchange(ref cutOffTicks, DateTime.UtcNow.Ticks); return ok; }
         /// An adapter restart had to be cut off (timed out) less than `within` ago.
         public static bool CutOffRecently(TimeSpan within) { var t = Interlocked.Read(ref cutOffTicks); return t > 0 && DateTime.UtcNow.Ticks - t < within.Ticks; }
@@ -1167,7 +1239,7 @@ namespace AX210WatchClaude
                 try { if (tick % 2 == 0) tn = pn.SendPingAsync(Internet, 1000, data, opt); } catch { pn = new Ping(); }
                 s.Gw = Result(tg, ref pg); s.Net = Result(tn, ref pn);
                 if (s.Gw >= 0) LastGwOk = DateTime.Now; if (s.Net >= 0) LastNetOk = DateTime.Now;
-                if (tick > 0) lock (L) { buf.Add(s); if (buf.Count > 3700) buf.RemoveRange(0, buf.Count - 3600); }
+                lock (L) { if (tick > 0) { buf.Add(s); if (buf.Count > 3700) buf.RemoveRange(0, buf.Count - 3600); } doneUpTo = s.T; }   // pings go out one round at a time, so every earlier one has finished
                 tick++;
                 int wait = 1000 - (int)(DateTime.Now - t0).TotalMilliseconds; if (wait > 0) Thread.Sleep(wait);
             }
@@ -1180,6 +1252,14 @@ namespace AX210WatchClaude
         }
         public List<PingSample> Recent(int seconds) { var since = DateTime.Now.AddSeconds(-seconds); lock (L) return buf.Where(x => x.T >= since).ToList(); }
         public PingStats Stats(int seconds) { return Compute(Recent(seconds), StallMs); }
+        DateTime doneUpTo = DateTime.MinValue;
+#if TESTS
+        internal void AddForTest(DateTime sent, int ms) { lock (L) { buf.Add(new PingSample { T = sent, Gw = ms, Net = -2 }); doneUpTo = sent; } }
+#endif
+        /// Every ping sent up to then has finished and is listed. (A round can take 3 s, so a fixed margin would miss some.)
+        public DateTime DoneUpTo { get { lock (L) return doneUpTo; } }
+        /// Stalls among the pings sent after `from`, up to `to`: a full count once DoneUpTo has reached `to`.
+        public int StallsBetween(DateTime from, DateTime to) { lock (L) return buf.Count(x => x.T > from && x.T <= to && x.Gw != -2 && (x.Gw < 0 || x.Gw >= StallMs)); }
         public int StallsSince(DateTime t) { lock (L) return buf.Count(x => x.T > t && x.Gw != -2 && (x.Gw < 0 || x.Gw >= StallMs)); }
         public static double Pct(List<double> sorted, double p)
         {
@@ -1649,7 +1729,8 @@ namespace AX210WatchClaude
             ms.Sort(); s.Median = ms.Count == 0 ? 9999 : PingMonitor.Pct(ms, 50); return s;
         }
         /// Benchmarks every provider over IPv4 and IPv6; applies the fastest if it clearly beats the current one.
-        public static string BenchmarkAndMaybeApply(bool apply, out string choice)
+        /// mayApply is asked at the end: the app may have been paused during the ~45 s measurement.
+        public static string BenchmarkAndMaybeApply(Func<bool> mayApply, out string choice)
         {
             choice = ""; var sb = new StringBuilder(); var cur = Current();
             sb.AppendLine("Current DNS: " + (cur.Count == 0 ? "(none)" : string.Join(", ", cur)));
@@ -1678,6 +1759,7 @@ namespace AX210WatchClaude
                 sb.AppendLine(fam + ": " + (better ? "best is " + best.Provider + string.Format(" ({0:0.0} ms)", best.Median) : "keeping " + pick.Provider + " (within 2 ms of the fastest)"));
             }
             choice = string.Join(", ", names);
+            bool apply = mayApply();
             if (apply && change && chosen.Count > 0)
             {
                 int idx = Adapter.IfIndex(); string o;
@@ -1807,7 +1889,9 @@ namespace AX210WatchClaude
         /// --render previews: shows the UI as the running app would, but never changes or writes anything.
         public bool ReadOnly; public bool CanAct { get { return IsAdmin && !ReadOnly; } }
         /// Allowed to change the system: elevated, not a preview, and "Automatic fixes" on (off = watch and log only).
-        bool MayChange { get { return CanAct && Cfg.AutoActions; } }
+        bool MayChange { get { return CanAct && Cfg.AutoActions && !Paused; } }   // paused = watch and log only, too
+        /// Nothing but the pause is stopping the app from acting.
+        bool PausedOnly { get { return Paused && CanAct && Cfg.AutoActions; } }
         public volatile ConnInfo Conn = new ConnInfo();
         public volatile PingStats P60 = new PingStats();
         public volatile bool InGame; public volatile string Health = "Starting…"; public volatile int Level = 3; public volatile string Busy = "";
@@ -1819,6 +1903,8 @@ namespace AX210WatchClaude
         readonly AutoResetEvent nudge = new AutoResetEvent(false);
         public readonly object StLock = new object();
         readonly DateTime started = DateTime.Now;
+        bool switchSeen;   // the app was switching at the last tick
+        string stallKey; readonly List<Tuple<string, DateTime, DateTime, string>> stallSpans = new List<Tuple<string, DateTime, DateTime, string>>();   // card, network, access point and channel at the last tick, and stretches that aren't counted yet (channel, from, to, RankStats key or null)
         DateTime lastBandLearn, lastSample, lastProfileCheck = DateTime.MinValue, lastUdp, lastSave, lastTick, lastPrune, lastProbeCheck, resumeGrace;
         DateTime? downSince; int ladder; bool deferNotified, ispNoted; DateTime linkUpSince = DateTime.MaxValue, streamModeRetry, ladderFrom, connectedSince; bool wasConnected; int streamModeFails, lastConnects; DateTime switchingUntil; string lastConnSsid = "", dropSsid = "", ladderHold = ""; DateTime ladderStepAt = DateTime.MinValue, ladderHoldSince = DateTime.MinValue, routerBackAt = DateTime.MinValue, ladderScanAt = DateTime.MinValue; bool offlineNoted;
         string lastConnDesc = "", lastKey = "";
@@ -2022,7 +2108,7 @@ namespace AX210WatchClaude
             if (!St.HistoryImported) ThreadPool.QueueUserWorkItem(_ => ImportHistory());
             Pinger.Internet = Cfg.InternetTarget; Pinger.StallMs = Cfg.StallMs; Pinger.Gateway = Adapter.Gateway(); Pinger.Start();
             CheckPowerBackup();
-            if (MayChange) ThreadPool.QueueUserWorkItem(_ => Harden());
+            HardenSoon();
             FeaturesStart(); RobustStart(); RouterStart();
             SystemEvents.PowerModeChanged += (s, e) => OnPowerMode(e.Mode);
             new Thread(Loop) { IsBackground = true, Name = "watchdog" }.Start();
@@ -2049,7 +2135,72 @@ namespace AX210WatchClaude
         public bool ModeBlocked(string band) { lock (StLock) { DateTime u; return St.ModeFailedUntil.TryGetValue(band, out u) && u > DateTime.UtcNow; } }
         public static bool BandAvailable(string b) { return Adapter.CanLockBands && (b != "6" || Adapter.Supports6); }
         public IEnumerable<string> UsableBands { get { return Cfg.BandOrder.Where(BandAvailable); } }
-        public string PreferredBand() { return UsableBands.FirstOrDefault(b => !ModeBlocked(b)) ?? UsableBands.FirstOrDefault() ?? "5"; }
+        public string PreferredBand()
+        {
+            var first = UsableBands.FirstOrDefault(); if (first == null) return "5";
+            if (!ModeBlocked(first)) return first;
+            // the first choice is blocked: a fallback that's in use and not blocked stays, because a changed ranking is no
+            // reason to drop a working link. Not 2.4 GHz, the last resort: once a better-ranked band's block ends, it's tried
+            // (a band that's reached that way stays, so this can't go back and forth). A fast-download switch isn't a fallback.
+            var cur = string.IsNullOrEmpty(St.CurrentMode) ? null : Profiles.BandOf(St.CurrentMode);
+            if (cur != null && cur != first && cur != "2.4" && !St.TurboActive && UsableBands.Contains(cur) && !ModeBlocked(cur)) return cur;
+            string why; return FallbackOrder(first, out why).FirstOrDefault(b => !ModeBlocked(b)) ?? first;
+        }
+        /// Where to step down to when the current band is unusable: the other bands ranked by what was measured here, the
+        /// configured order where there's too little evidence. A crash on a band in the last 7 days (not on a channel that's
+        /// already avoided) sends it to the back; then the latest Band test (30 days) decides; then stalls per hour (an hour
+        /// or more on the band). Either one counts only when every band being compared has it: a band that's hardly been
+        /// used isn't worse than one that's known to stall.
+        public List<string> FallbackOrder(string current, out string why)
+        {
+            var bands = UsableBands.Where(b => b != current).ToList(); var home = CurrentHome; var card = Adapter.InstanceId;
+            // crashes from before 1.0.5 have no card: they count (until they're a week old), because missing a bad band is worse
+            var mine = new Dictionary<string, bool>(); Func<string, bool> isMine = id => { bool m; if (!mine.TryGetValue(id ?? "", out m)) mine[id ?? ""] = m = SameCard(id, card); return m; };
+            var scores = new Dictionary<string, double>(); DateTime at; var time = new Dictionary<string, double[]>(); var crashed = new HashSet<string>();
+            lock (StLock)
+            {
+                // another card or home network: measured on a different setup, so they say nothing here
+                if (St.BandScores != null && isMine(St.BandScoresCard) && (string.IsNullOrEmpty(St.BandScoresHome) || St.BandScoresHome.Split('\n').Contains(home)))
+                    foreach (var kv in St.BandScores) scores[kv.Key] = kv.Value;
+                at = St.BandScoresAt;
+                foreach (var i in St.Incidents.Where(i => i.Kind == "crash" && i.Time > DateTime.UtcNow.AddDays(-7)))
+                {
+                    var p = (i.Key ?? "").Split('|'); int ch; if (p.Length != 2 || !int.TryParse(p[1], out ch) || !isMine(i.Card)) continue;
+                    if (!(p[0] == "5" && Cfg.AvoidChannels5.Contains(ch)) && !IsQuarantined(i.Key)) crashed.Add(p[0]);   // an avoided channel's crashes don't count against its band
+                }
+                // a router can use a separate name for each band: names from one Band test belong together (other home networks may be somewhere else)
+                var names = (St.BandScoresHome ?? "").Split('\n'); if (home == null || !names.Contains(home)) names = new[] { home };
+                var oldest = RankDay(DateTime.UtcNow.AddDays(-RankDays));
+                foreach (var kv in St.RankStats)
+                {
+                    var k = kv.Key.Split('\n'); if (k.Length != 4 || !names.Contains(k[1]) || string.CompareOrdinal(k[3], oldest) < 0 || !isMine(k[0])) continue;
+                    var p = k[2].Split('|'); int ch; if (p.Length == 2 && int.TryParse(p[1], out ch) && !ChannelOk(p[0], ch)) continue;   // avoided or blocked, as with crashes
+                    double[] a; if (!time.TryGetValue(p[0], out a)) time[p[0]] = a = new double[2]; a[0] += kv.Value.Seconds; a[1] += kv.Value.Stalls;
+                }
+            }
+            bool tested = scores.Count >= 2 && (DateTime.UtcNow - at).TotalDays <= 30;
+            Func<string, double> perHour = b => { double[] a; return time.TryGetValue(b, out a) && a[0] >= 3600 ? a[1] / (a[0] / 3600) : double.MaxValue; };
+            var cfg = Cfg.BandOrder;
+            bool byTest = tested && bands.All(scores.ContainsKey), byStalls = !byTest && bands.All(b => perHour(b) < double.MaxValue);
+            var ranked = bands.OrderBy(b => crashed.Contains(b) ? 1 : 0)
+                              .ThenBy(b => byTest ? scores[b] : byStalls ? perHour(b) : 0)
+                              .ThenBy(b => cfg.IndexOf(b) < 0 ? 99 : cfg.IndexOf(b)).ToList();
+            var parts = new List<string>();
+            if (bands.Any(crashed.Contains)) parts.Add("crashed in the last week: " + string.Join(", ", bands.Where(crashed.Contains).Select(b => b + " GHz")));
+            if (byTest) parts.Add("Band test " + at.ToLocalTime().ToString("MMM d") + ": " + string.Join(", ", bands.Where(scores.ContainsKey).OrderBy(b => scores[b]).Select(b => b + " GHz " + scores[b].ToString("0"))));
+            else if (byStalls) parts.Add("stalls per hour: " + string.Join(", ", bands.Where(b => perHour(b) < double.MaxValue).OrderBy(perHour).Select(b => b + " GHz " + perHour(b).ToString("0.#"))));
+            if (!byTest && !byStalls) parts.Add(parts.Count > 0 ? "otherwise your band order" : "your band order (not enough measurements yet)");
+            why = string.Join("; ", parts);
+            return ranked;
+        }
+        /// What to try, in order, when the current band has a problem: the first choice unless it's the current band or blocked, then the
+        /// other bands as FallbackOrder ranks them. (Blocked bands are skipped when it's used.)
+        public List<string> StepDownOrder(string current, out string why)
+        {
+            var r = FallbackOrder(current, out why); var first = UsableBands.FirstOrDefault();
+            if (first != null && !ModeBlocked(first) && r.Remove(first)) { r.Insert(0, first); why = first + " GHz is your first choice; then: " + why; }
+            return r;
+        }
         public string ApName(string bssid) { return string.IsNullOrEmpty(bssid) ? "—" : IsAvoidBssid(bssid) ? "Extender" : "Router"; }
         public string Describe(ConnInfo c) { return c == null || !c.Connected ? "disconnected" : string.Format("{0} {1} GHz ch {2} ({3} dBm)", ApName(c.Bssid), c.Band, c.Channel, c.Rssi); }
         public string Describe(Bss b) { return string.Format("{0} {1} GHz ch {2} ({3} dBm, {4})", ApName(b.Bssid), b.Band, b.Channel, b.Rssi, b.Bssid); }
@@ -2072,15 +2223,15 @@ namespace AX210WatchClaude
                 if (disp != CurrentGame)
                 {
                     Log.Write("GAME", disp + (streaming ? " is streaming" : viaStream ? " is running over a stream" : " is running") + " — non-urgent changes will wait");
-                    if (CurrentGame != "") OnGameEnded(CurrentGame);
+                    if (CurrentGame != "") OnGameEnded(CurrentGame, true);
                     CurrentGame = disp; OnGameStarted(disp, streaming || viaStream);
                 }
                 else if (viaStream && session != null && !session.Streaming)
                 {
                     // the stream started after the game: from now on its rules apply, and a Wi-Fi Direct pause is undone
-                    session.Streaming = true; int gen = Interlocked.Increment(ref wfdGen);
+                    session.Streaming = true;
                     Log.Write("GAME", disp + " is now running over a stream");
-                    if (CanAct) ThreadPool.QueueUserWorkItem(_ => RestoreWifiDirect("a stream started during " + disp, gen));
+                    GameChangesSoon("a stream started during " + disp);
                 }
                 RecordGame(disp, gname, gpath, named);
             }
@@ -2160,7 +2311,7 @@ namespace AX210WatchClaude
             try
             {
                 var now = DateTime.Now;
-                if (Paused && now > PausedUntil) { Paused = false; Log.Write("INFO", "Automatic actions resumed"); }
+                if (Paused && now > PausedUntil) Resume();
                 AdapterWatch(now);   // card gone / Wi-Fi switched off: decided before anything reads the connection
                 var c = Wlan.GetConnection(); Conn = c;
                 Pinger.Gateway = Adapter.Gateway();
@@ -2180,11 +2331,17 @@ namespace AX210WatchClaude
                 }
                 // stats for the band/channel we're on
                 double dt = lastTick == default(DateTime) ? 0 : (now - lastTick).TotalSeconds;
-                if (c.Connected && dt > 0 && dt < 30) lock (StLock) { var s = Stat(c.Key); s.Seconds += dt; s.Stalls += Pinger.StallsSince(lastTick); }
+                // The app's own reconnects, band switches and card restarts lose pings that say nothing about a band. One can start
+                // and finish between two ticks, so Connects is compared.
+                bool ownSwitch = Volatile.Read(ref Wlan.Connects) != lastConnects || now < switchingUntil || Volatile.Read(ref Wlan.Connecting) > 0 || Adapter.WorkedRecently(TimeSpan.FromSeconds(15));
+                MeasureStretch(c, now, dt, ownSwitch);
+                var pingsDone = Pinger.DoneUpTo; if (pingsDone > now.AddSeconds(-40)) pingsDone = now.AddSeconds(-40);
+                CountStalls(pingsDone);
                 lastTick = now;
                 FeaturesTick(c);
                 RobustTick(c, now);
                 LinkTick(c, now);
+                DpcTick(now, Pinger.StallsBetween, pingsDone);
                 HouseholdTick(now);
 
                 bool warm = (now - Pinger.Started).TotalSeconds > 12;
@@ -2205,7 +2362,7 @@ namespace AX210WatchClaude
                 if (warm)
                 {
                     if (expected) { if (downSince != null) { downSince = null; ladder = 0; Log.Write("CONN", RadioIsOff ? "That was Wi-Fi being switched off, not an outage" : WiredName != null ? "Ethernet carries the traffic now; not an outage" : "Another adapter carries the traffic while this PC's card is down; not an outage"); } }
-                    else if (!linkUp) { if (downSince == null && !appSwitching) { downSince = now; ladder = 0; ladderHold = ""; offlineNoted = false; routerBackAt = ladderScanAt = DateTime.MinValue; offSixSince = null; if ((now - sixBackMovedAt).TotalMinutes > 10) { sixBackTries = 0; sixBackNext = DateTime.MinValue; } OnLinkLost(c); WakeProblem(); Log.Write("CONN", "Connection lost (" + (CardMissing ? (WlanServiceDown ? "Windows' Wi-Fi service stopped" : "the Wi-Fi card is gone") : c.Connected ? "router not answering" : "Wi-Fi disconnected") + ")"); } }
+                    else if (!linkUp) { if (downSince == null && !appSwitching) { LeaveOutOutage(); downSince = now; ladder = 0; ladderHold = ""; offlineNoted = false; routerBackAt = ladderScanAt = DateTime.MinValue; offSixSince = null; if ((now - sixBackMovedAt).TotalMinutes > 10) { sixBackTries = 0; sixBackNext = DateTime.MinValue; } OnLinkLost(c); WakeProblem(); Log.Write("CONN", "Connection lost (" + (CardMissing ? (WlanServiceDown ? "Windows' Wi-Fi service stopped" : "the Wi-Fi card is gone") : c.Connected ? "router not answering" : "Wi-Fi disconnected") + ")"); } }
                     else if (downSince != null)
                     {
                         double secs = (now - downSince.Value).TotalSeconds; var cause = OnLinkBack(c, downSince.Value, secs);
@@ -2214,8 +2371,8 @@ namespace AX210WatchClaude
                 }
                 WakeTick(c, linkUp, expected, now);
                 SixTick(c, now);   // after downSince/linkUpSince/switchingUntil are current
-                if (c.Connected && Cfg.LowLatencyMode && MayChange) EnsureLowLatency();
-                else if (c.Connected && ReadOnly) { int bg0, st0; Wlan.Query(WlanNative.OpBackgroundScan, out bg0); Wlan.Query(WlanNative.OpStreamingMode, out st0); LowLatencyState = (bg0 == 0 ? "background scan off" : "background scan ON") + ", " + (st0 != 0 ? "streaming mode on" : "streaming mode OFF"); }
+                LowLatencyTick(c);
+                if (c.Connected && ReadOnly) { int bg0, st0; Wlan.Query(WlanNative.OpBackgroundScan, out bg0); Wlan.Query(WlanNative.OpStreamingMode, out st0); LowLatencyState = (bg0 == 0 ? "background scan off" : "background scan ON") + ", " + (st0 != 0 ? "streaming mode on" : "streaming mode OFF"); }
                 EvaluateHealth(linkUp, warm);
                 // the recovery ladder and placement fixes need a card that's listed, switched on, and carrying the traffic
                 if (warm && !Paused && Cfg.AutoActions && CanAct && !CardMissing && !CardAbsent && !expected) { if (downSince != null) RecoveryLadder(); else Decide(c); }
@@ -2229,8 +2386,159 @@ namespace AX210WatchClaude
             catch (Exception ex) { Log.Write("ERROR", "tick: " + ex); }
         }
 
+        /// Time and stalls count between two ticks on the same network and channel, with no outage (around a drop or a move,
+        /// nobody knows which channel they belong to). A stretch counts once every ping sent in it has finished, even after a
+        /// later drop, but not before 40 s: an outage is only noticed some seconds after it starts (LeaveOutOutage).
+        /// For the ranking, only Wi-Fi's own traffic counts (with Ethernet in use, the pings go over the cable, and that's only
+        /// noticed within 20 s), and only on access points the app would choose. A stretch that touches one of the app's own
+        /// switches at either end is left out.
+        void MeasureStretch(ConnInfo c, DateTime now, double dt, bool ownSwitch)
+        {
+            var cardNow = c.Connected ? Adapter.InstanceId : ""; string here = c.Connected ? cardNow + "\n" + c.Ssid + "\n" + c.Bssid + "\n" + c.Key : null;
+            string rank = cardNow != "" && IsHome(c.Ssid) && !IsAvoidBssid(c.Bssid) && !onCable ? cardNow + "\n" + c.Ssid + "\n" + c.Key + "\n" + RankDay(now.ToUniversalTime()) : null;
+            if (ownSwitch && !switchSeen) LeaveOutOutage();
+            bool switched = ownSwitch || switchSeen; switchSeen = ownSwitch;
+            if (here != null && here == stallKey && dt > 0 && dt < 30 && downSince == null && !switched) stallSpans.Add(Tuple.Create(c.Key, lastTick, now, rank));
+            if (onCable) for (int i = 0; i < stallSpans.Count; i++) { var w = stallSpans[i]; if (w.Item4 != null && w.Item3 > now.AddSeconds(-30)) stallSpans[i] = Tuple.Create(w.Item1, w.Item2, w.Item3, (string)null); }
+            stallKey = here;
+        }
+        const int RankDays = 30;   // like the Band test's scores
+        static string RankDay(DateTime utc) { return utc.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture); }
+        void CountStalls(DateTime pingsDone)
+        {
+            while (stallSpans.Count > 0 && (stallSpans[0].Item3 <= pingsDone || stallSpans.Count > 200))   // 200: the pinger is stuck, so don't pile up
+            {
+                var s = stallSpans[0]; stallSpans.RemoveAt(0);
+                double secs = Math.Max(0, (s.Item3 - s.Item2).TotalSeconds); int n = Pinger.StallsBetween(s.Item2, s.Item3);
+                lock (StLock)
+                {
+                    var all = Stat(s.Item1); all.Seconds += secs; all.Stalls += n;
+                    if (s.Item4 == null) continue;
+                    ChannelStat r; if (!St.RankStats.TryGetValue(s.Item4, out r)) St.RankStats[s.Item4] = r = new ChannelStat();
+                    r.Seconds += secs; r.Stalls += n;
+                }
+            }
+        }
+        /// An outage has just been noticed, or the app has started a switch of its own. Either way, what was measured since the
+        /// last ping reply says nothing about the band or the drivers (a restarting router loses every ping while the card
+        /// stays connected).
+        void LeaveOutOutage()
+        {
+            var from = Pinger.LastGwOk > Pinger.LastNetOk ? Pinger.LastGwOk : Pinger.LastNetOk;
+            stallSpans.RemoveAll(s => s.Item3 > from); DpcLeaveOut(from);
+        }
+
+        // ---------- pause
+        bool lowLatencyHeld; int lowLatencyTries; volatile bool hardenAfterPause, settingsAfterPause;   // system settings to re-apply after the pause: the app's own wish, or a setting the user changed
+        /// Paused = watch and log only, and Windows handles Wi-Fi by itself. What the app was holding is handed back:
+        /// low-latency mode (on the next tick) and a game's Wi-Fi Direct and battery changes. Saved settings (band, power
+        /// plan, traffic rules) stay as they are: changing them back would drop Wi-Fi.
+        readonly object pauseLock = new object();   // Paused, hardenAfterPause and settingsAfterPause change together (never hold it during the work itself)
+        public void Pause(TimeSpan length)
+        {
+            lock (pauseLock) { PausedUntil = DateTime.Now + length; Paused = true; }
+            var until = PausedUntil.ToString("HH:mm");
+            Log.Write("INFO", "Automatic actions paused until " + until + (PausedOnly ? " (watching only; crash protection is off)" : ""));
+            if (PausedOnly)   // otherwise it wasn't changing anything anyway
+            {
+                GameChangesSoon("actions paused");
+                Note("paused", "Paused: crash protection is off", "Until " + until + ", the app only watches and Windows handles Wi-Fi. Crash protection" + (Cfg.LowLatencyMode ? ", low-latency mode" : "") +
+                    " and automatic fixes are off." + (Busy != "" && !TestRunning ? " A change that's already under way finishes first." : "") + " Click Resume to turn them back on.", ToolTipIcon.Warning, 0);
+            }
+            nudge.Set();
+        }
+
+        public void Resume()
+        {
+            if (!Paused) return;
+            // before Paused goes off: an outage or a missing card may have lasted the whole pause, and recovery must start
+            // from its first step instead of jumping straight to an adapter restart
+            if (downSince != null)
+            {
+                // never earlier than what it was waiting for: after the card comes back, Windows gets time to reconnect by itself
+                var from = DateTime.Now; if (resumeGrace > from) from = resumeGrace; if (ladderFrom > from) from = ladderFrom;
+                ladderFrom = from; ladder = 0;
+            }
+            if (CardMissing && vanishStep != 9) { vanishCalm = DateTime.Now; vanishStep = 0; }
+            streamModeRetry = DateTime.MinValue; streamModeFails = 0;
+            bool forUser, forApp;
+            lock (pauseLock)
+            {
+                Paused = false;
+                forUser = settingsAfterPause && CanAct; forApp = hardenAfterPause && MayChange;   // the user's change applies even with automatic fixes off
+                if (forUser) settingsAfterPause = hardenAfterPause = false; else if (forApp) hardenAfterPause = false;
+            }
+            RefreshReleasedLabel();
+            Log.Write("INFO", "Automatic actions resumed");
+            if (forUser) ThreadPool.QueueUserWorkItem(_ => HardenForUser()); else if (forApp) HardenSoon();
+            GameChangesSoon("actions resumed");
+            nudge.Set();
+        }
+
+        /// Re-applies the app's system settings in the background. While paused, that waits until actions resume.
+        void HardenSoon()
+        {
+            if (MayHardenNow()) ThreadPool.QueueUserWorkItem(_ => { if (MayHardenNow()) Harden(); });   // it may have been paused since
+        }
+        /// True to go ahead; while paused, it's noted for when actions resume instead.
+        bool MayHardenNow()
+        {
+            lock (pauseLock) { if (MayChange) return true; if (PausedOnly) hardenAfterPause = true; return false; }
+        }
+
+        /// With automatic fixes off, a traffic-priority change applies only the traffic rules. Power settings stay as they are:
+        /// the user may have restored the originals.
+        void HardenForUser() { if (Cfg.AutoActions) Harden(); else ApplyTrafficRules(); }
+        void ApplyTrafficRules()
+        {
+            lock (hardenLock)
+                try
+                {
+                    CaptureSystemOriginals();
+                    string o; bool ok = Ps.Run("$r=@()\r\n" + QosSection() + "\r\n$r -join '; '", 120, out o);
+                    Log.Write("INFO", "Game traffic priority: " + (ok ? o : "partly failed: " + o));
+                    if (ok && Cfg.QosTagGame) lock (StLock) foreach (var exe in Cfg.QosAlwaysExes) St.GameQos[exe.ToLowerInvariant()] = PolicyName(exe, exe.ToLowerInvariant());
+                    Save();
+                }
+                catch (Exception ex) { Log.Write("ERROR", "game traffic priority: " + ex.Message); }
+        }
+
+        /// For a setting the user just changed: applied now, or when actions resume, which the returned text says. One that
+        /// only matters with automatic fixes on (needsAuto) isn't applied if they've been turned off by then.
+        string HardenForSettings(bool needsAuto)
+        {
+            lock (pauseLock) if (PausedOnly) { if (needsAuto) hardenAfterPause = true; else settingsAfterPause = true; return " (applies when actions resume)"; }
+            ThreadPool.QueueUserWorkItem(_ => HardenForUser()); return "";
+        }
+
+        void LowLatencyTick(ConnInfo c)
+        {
+            if (c.Connected && Cfg.LowLatencyMode && MayChange) EnsureLowLatency();
+            else if (c.Connected && CanAct && !MayChange && lowLatencyHeld) ReleaseLowLatency();   // paused, or automatic fixes off
+        }
+        string WatchingWhy { get { return Cfg.AutoActions ? "paused" : "automatic fixes are off"; } }
+        /// After Resume, or when automatic fixes change: a released low-latency mode's label matches why it's off now. Once
+        /// the app may act again, the next tick turns it back on if it's on in Settings.
+        void RefreshReleasedLabel()
+        {
+            if (!LowLatencyState.StartsWith("off while ") && !LowLatencyState.StartsWith("couldn't be turned off while ")) return;
+            if (!Paused && Cfg.AutoActions) LowLatencyState = Cfg.LowLatencyMode ? "" : "off (turned off in settings)";
+            else if (!lowLatencyHeld && LowLatencyState.StartsWith("off while ")) LowLatencyState = "off while " + WatchingWhy + " (Windows' default)";
+        }
+
+        /// Hands background scans and streaming mode back to Windows; tried again on later ticks (5 times at most).
+        void ReleaseLowLatency()
+        {
+            uint r1 = Wlan.SetBool(WlanNative.OpBackgroundScan, true), r2 = Wlan.SetBool(WlanNative.OpStreamingMode, false);
+            bool ok = r1 == 0 && r2 == 0;
+            if (ok || ++lowLatencyTries >= 5) lowLatencyHeld = false;
+            var state = ok ? "off while " + WatchingWhy + " (Windows' default)" : "couldn't be turned off while " + WatchingWhy + " (rc=" + r1 + "/" + r2 + ")";
+            if (state != LowLatencyState) { Log.Write("INFO", "Low-latency mode: " + state); LowLatencyState = state; }
+        }
+
         void EnsureLowLatency()
         {
+            lowLatencyHeld = true; lowLatencyTries = 0;
             int bg, stream; var parts = new List<string>(); var now = DateTime.Now;
             if (Wlan.Query(WlanNative.OpBackgroundScan, out bg) && bg != 0) { var rc = Wlan.SetBool(WlanNative.OpBackgroundScan, false); parts.Add("background scan off rc=" + rc); }
             bool triedStream = false;
@@ -2275,7 +2583,7 @@ namespace AX210WatchClaude
                 issues.Add(orx > Cfg.GuardRxMbps || otx > Cfg.GuardTxMbps ? string.Format("unstable ping (other devices are using ↓ {0:0} / ↑ {1:0} Mbps)", orx, otx) : "unstable ping");
             }
             if (c.Band == "2.4") issues.Add("2.4 GHz fallback");
-            if (Paused) issues.Add("actions paused");
+            if (Paused) issues.Add(PausedOnly ? "actions paused (crash protection off)" : "actions paused");
             Level = issues.Count == 0 ? 0 : 1;
             var where = Describe(c) + (!IsHome(c.Ssid) && !string.IsNullOrEmpty(Cfg.HomeSsid) ? " · not a home network, so watching only" : "");
             Health = issues.Count == 0 ? "Healthy — " + where : string.Join(", ", issues) + " — " + where;
@@ -2308,7 +2616,7 @@ namespace AX210WatchClaude
         public DateTime ProgressEnds { get { return progressEnds; } }
         public void SetProgress(string step, double secondsLeft) { Progress = step ?? ""; progressEnds = DateTime.Now.AddSeconds(secondsLeft); }
         static readonly Dictionary<string, int> TestSeconds = new Dictionary<string, int>   // typical lengths, for the countdown
-        { { "Latency test", 32 }, { "Speed test", 30 }, { "Band test", 240 }, { "Stability test", 610 }, { "DNS benchmark", 45 }, { "6 GHz re-test", 380 } };
+        { { "Latency test", 32 }, { "Speed test", 30 }, { "Band test", 240 }, { "Stability test", 610 }, { "DNS benchmark", 45 }, { "6 GHz re-test", 380 }, { "Driver latency test", 40 } };
 
         volatile string placementWait; DateTime placementRetryAt = DateTime.MinValue, placementTriedAt = DateTime.MinValue;   // a fix that found nothing better, and when to look again
         DateTime? offSixSince, on6Since; DateTime sixBackNext = DateTime.MinValue, sixBackMovedAt = DateTime.MinValue; int sixBackTries;   // in 6 GHz mode but on another band, and the back-off
@@ -2351,6 +2659,7 @@ namespace AX210WatchClaude
                     RunAction("Back to 6 GHz", () =>
                     {
                         Wlan.Scan(); Thread.Sleep(4000);
+                        if (StopForPause("going back to 6 GHz")) return;
                         var f = Router6InList();
                         if (f == null) { Log.Write("CONN", "In 6 GHz mode but on " + from + " GHz: the router's 6 GHz network isn't in range right now"); return; }
                         if (f.Rssi < -72) { Log.Write("CONN", "In 6 GHz mode but on " + from + " GHz: the router's 6 GHz signal is too weak here (" + f.Rssi + " dBm) to move back"); return; }
@@ -2390,7 +2699,7 @@ namespace AX210WatchClaude
                 }
             }
             if (Cfg.AutoDns && (DateTime.UtcNow - St.LastDnsBench).TotalDays >= Cfg.DnsBenchmarkDays && (now - started).TotalMinutes > 3)
-                RunAction("DNS benchmark", () => RunDns(true));
+                RunAction("DNS benchmark", () => RunDns(true, true));
         }
 
         List<string> ProfileDrift(string mode)
@@ -2530,16 +2839,28 @@ namespace AX210WatchClaude
             return false;
         }
 
+        /// For automatic actions, after a wait and before each new change: paused (or automatic fixes turned off) since it
+        /// started? A switch already in progress still finishes or rolls back.
+        bool StopForPause(string what)
+        {
+            if (MayChange) return false;
+            Log.Write("INFO", "Stopped " + what + ": " + (Paused ? "actions are paused" : "automatic fixes are off")); return true;
+        }
+
         void FixPlacement(string problem)
         {
             var c = Wlan.GetConnection();
             Log.Write("ACTION", "Fixing: " + problem);
             if (!InGame) { Wlan.Scan(); Thread.Sleep(4000); }   // scans cause small lag spikes, so not mid-game
+            if (StopForPause("fixing this")) return;
             if (TryConnectBest(c.Band))
             {
                 string why; if (WaitForBand(c.Band, 25, out why)) { var n = Wlan.GetConnection(); Log.Write("ACTION", "Fixed — now on " + Describe(n)); Note("fixed", "Wi-Fi fixed", "Moved to " + Describe(n) + ".", ToolTipIcon.Info, 0); return; }
             }
-            foreach (var b in UsableBands) { if (b == c.Band || ModeBlocked(b)) continue; if (ApplyMode(b, problem, true)) return; }
+            if (StopForPause("fixing this")) return;
+            string fwhy; var fallback = StepDownOrder(c.Band, out fwhy);
+            if (fallback.Any(b => !ModeBlocked(b))) Log.Write("ACTION", "Stepping down, in this order: " + string.Join(" › ", fallback.Where(b => !ModeBlocked(b)).Select(b => b + " GHz")) + " (" + fwhy + ")");
+            foreach (var b in fallback) { if (ModeBlocked(b)) continue; if (StopForPause("trying other bands")) return; if (ApplyMode(b, problem, true)) return; }
             placementWait = problem; placementRetryAt = DateTime.Now.AddMinutes(10); placementTriedAt = DateTime.Now;
             Log.Write("ACTION", "Couldn't find a better option; staying put, and trying again in 10 minutes");
             Note("stuck", "Nothing better right now", "Wi-Fi is " + problem + ", and no other band or access point is usable at the moment. The app tries again in 10 minutes, or right away if the driver crashes.", ToolTipIcon.Warning, 60);
@@ -2577,6 +2898,7 @@ namespace AX210WatchClaude
                 // held, not used up: once the reason passes (the network shows up again) and Wi-Fi is still down, the restart runs
                 if (ScanPending(fresh)) { OfflineCheck(down); return; }
                 if (RouterHold(home, homeVisible, "restarting")) { OfflineCheck(down); return; }
+                if (RouterBusy(fresh, home)) { OfflineCheck(down); return; }
                 if (RecentSecurityFailure && !(ladderHold == "security" && (DateTime.Now - ladderHoldSince).TotalMinutes >= 3))   // held 3 minutes at most: then restart anyway
                 {
                     if (ladderHold != "security") { ladderHold = "security"; ladderHoldSince = DateTime.Now; Log.Write("CONN", "The router rejected the Wi-Fi password; restarting the adapter can't fix that, so it waits"); Note("wifisecurity", "Wi-Fi password rejected", "The router said the network key didn't match. Check the network's password.", ToolTipIcon.Warning, 30); }
@@ -2595,9 +2917,28 @@ namespace AX210WatchClaude
             }
             else OfflineCheck(down);
         }
-        /// The router's network isn't visible (it's restarting or off): hold the next step. Once it's back, Windows reconnects
-        /// by itself within seconds, so 30 s more, or up to 2 minutes while the card is associated and the router finishes
-        /// starting. True while held.
+        /// The card is still associated and its scan since the drop heard that very access point, and the driver hasn't
+        /// crashed: the card works and the router isn't passing traffic (restarting with its radio up, or overloaded).
+        /// Restarting the adapter can't fix that, so it waits, 3 minutes at most in case the card is stuck in a way a scan
+        /// doesn't show. Only on the home network being recovered, and not on an avoided access point: there, waiting would
+        /// leave the PC stuck. The 3 minutes run from when recovery started (after a pause, or once the card is back); a
+        /// crash any time in the outage counts.
+        bool RouterBusy(List<Bss> fresh, string home)
+        {
+            var c = Conn; if (c == null || !c.Connected || string.IsNullOrEmpty(c.Bssid) || downSince == null) return false;
+            if (c.Ssid != home || IsAvoidBssid(c.Bssid)) return false;
+            var since = ladderFrom > downSince.Value ? ladderFrom : downSince.Value;
+            var heard = fresh.FirstOrDefault(b => string.Equals(b.Bssid, c.Bssid, StringComparison.OrdinalIgnoreCase));
+            if (heard == null || (DateTime.Now - since).TotalMinutes >= 3 || CrashAfter(downSince.Value.AddSeconds(-30))) return false;
+            if (ladderHold != "routerbusy")
+            {
+                ladderHold = "routerbusy";
+                Log.Write("CONN", string.Format("The card still hears the router's radio ({0} dBm) but the router isn't passing traffic{1}: it's probably restarting or busy, so the adapter restart waits (3 minutes at most)",
+                    heard.Rssi, Router.EverAvailable && !Router.Available ? ", and it stopped answering UPnP" : ""));
+                Note("routerbusy", "Router not answering", "Wi-Fi is still connected to the router, but the router isn't passing traffic. It may be restarting.", ToolTipIcon.Warning, 30);
+            }
+            return true;
+        }
         /// Nothing heard since the drop (background scans are off): scan, at most once a minute, and wait 6 s for its results.
         bool ScanPending(List<Bss> fresh)
         {
@@ -2605,6 +2946,9 @@ namespace AX210WatchClaude
             if ((DateTime.Now - ladderScanAt).TotalSeconds >= 60) { ladderScanAt = DateTime.Now; Wlan.Scan(); }
             return (DateTime.Now - ladderScanAt).TotalSeconds < 6;
         }
+        /// The router's network isn't visible (it's restarting or off): hold the next step. Once it's back, Windows reconnects
+        /// by itself within seconds, so 30 s more, or up to 2 minutes while the card is associated and the router finishes
+        /// starting. True while held.
         bool RouterHold(string home, bool homeVisible, string step)
         {
             if (!homeVisible)
@@ -2667,7 +3011,7 @@ namespace AX210WatchClaude
             var c = Conn; string key = c.Connected ? c.Key : lastKey;
             lock (StLock)
             {
-                var rec = new IncidentRec { Time = inc.Time.ToUniversalTime(), Kind = inc.Kind, Title = inc.Title, Key = key, Detail = inc.Detail };
+                var rec = new IncidentRec { Time = inc.Time.ToUniversalTime(), Kind = inc.Kind, Title = inc.Title, Key = key, Detail = inc.Detail, Card = inc.Kind == "crash" ? Adapter.InstanceId : null };
                 if (inc.Kind == "disconnect" || inc.Kind == "connfail")
                 {
                     St.ConnEvents.Add(rec); St.ConnEvents.RemoveAll(i => i.Time < DateTime.UtcNow.AddDays(-14));
@@ -2693,13 +3037,13 @@ namespace AX210WatchClaude
                         lock (StLock)
                             foreach (var d in St.ConnEvents.Where(i => i.Kind == "disconnect" && Math.Abs((i.Time - inc.Time.ToUniversalTime()).TotalSeconds) <= 15 && (i.Title ?? "").Contains("the driver or the router")))
                                 d.Title = "Wi-Fi disconnected: a Wi-Fi firmware crash (the chip reset)";
-                        Note("crash", "Wi-Fi driver crashed and recovered", inc.Plain + " On " + KeyLabel(key) + ".", ToolTipIcon.Warning, 10);
+                        Note("crash", "Wi-Fi driver crashed and recovered", inc.Plain + " On " + KeyLabel(key) + "." + (PausedOnly ? " Actions are paused, so crash protection is off. Click Resume to turn it back on." : ""), ToolTipIcon.Warning, 10);
                         if (last30 >= 2 || last24 >= 5)
                         {
                             int hours = last24 >= 5 ? Cfg.QuarantineHours * 3 : Cfg.QuarantineHours;
                             lock (StLock) St.Quarantine[key] = DateTime.UtcNow.AddHours(hours);
                             Log.Write("ACTION", "Quarantined " + KeyLabel(key) + " for " + hours + " h (" + last30 + " crashes in 30 min, " + last24 + " in 24 h)");
-                            Note("quarantine", "Avoiding " + KeyLabel(key), "It crashed " + last30 + " times in 30 minutes. Moving off it.", ToolTipIcon.Warning, 0);
+                            Note("quarantine", (MayAct ? "Avoiding " : "Repeated crashes on ") + KeyLabel(key), "It crashed " + last30 + " times in 30 minutes. " + (MayAct ? "Moving off it." : PausedOnly ? "Actions are paused, so the app won't move off it until they resume. Click Resume to turn crash protection back on." : "Automatic fixes are off, so the app won't move off it."), ToolTipIcon.Warning, 0);
                         }
                         Save(); nudge.Set(); break;
                     }
@@ -2734,7 +3078,7 @@ namespace AX210WatchClaude
             Note("driver", Adapter.IsIntel ? "Intel Wi-Fi driver updated" : "Wi-Fi driver updated", was + " → " + v + ". Re-checking settings.", ToolTipIcon.Info, 0);
             lock (StLock) St.LastDriverVersion = v;
             lastProfileCheck = DateTime.MinValue;
-            if (MayChange) ThreadPool.QueueUserWorkItem(_ => Harden());
+            HardenSoon();
             OnDriverChanged(); CheckDriverSourceLater(was, v);
             lock (StLock) St.NextSixRetest = DateTime.UtcNow.AddMinutes(30);   // a new driver: is 6 GHz better now?
             return true;
@@ -2773,6 +3117,9 @@ namespace AX210WatchClaude
         readonly object hardenLock = new object();
         public void Harden()
         {
+#if TESTS
+            if (Seam.OnHarden != null) { Seam.OnHarden(); return; }
+#endif
             lock (hardenLock)   // one at a time: the first run's backup must be taken before any run changes anything
                 try { HardenCore(); } catch (Exception ex) { Log.Write("ERROR", "system settings: " + ex.Message); }
         }
@@ -2877,14 +3224,17 @@ $o.Keys | ForEach-Object { $_ + '=' + $o[$_] }").Replace("%SW%", SubWifi).Replac
         {
             CaptureSystemOriginals();
             // laptops: on battery, Wi-Fi power saving stays at the user's/Windows' level unless a game runs (OnGameStarted lifts it)
-            bool laptop = HasBattery && Cfg.BatteryAware; string dc = laptop && !InGame ? BatteryWifiValue() : "0";
+            // while a game wants it lifted, the battery value is left to BatteryFollow (run right after), which saves the plan's
+            // own value before it writes 0: a 0 written here would be saved as that value
+            bool laptop = HasBattery && Cfg.BatteryAware; string dc = !laptop ? "0" : BatteryLiftWanted ? null : BatteryWifiValue();
+            if (HasBattery && dc != null) NoteZero(ActiveScheme(), dc == "0");   // battery-aware off: this 0 is the app's, not the user's
             var s = @"
 $r=@()
 powercfg /setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0 | Out-Null
-powercfg /setdcvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a %DC% | Out-Null
+%DCLINE%
 powercfg /setacvalueindex SCHEME_CURRENT 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 0 | Out-Null
 powercfg /setactive SCHEME_CURRENT | Out-Null
-$r+='Wi-Fi power saving: max performance%DCNOTE%; PCIe link power saving: off'".Replace("%DC%", dc).Replace("%DCNOTE%", laptop ? " when plugged in or gaming, normal on battery" : "") + @"
+$r+='Wi-Fi power saving: max performance%DCNOTE%; PCIe link power saving: off'".Replace("%DCLINE%", dc == null ? "" : "powercfg /setdcvalueindex SCHEME_CURRENT " + SubWifi + " " + SetWifi + " " + dc + " | Out-Null").Replace("%DCNOTE%", laptop ? " when plugged in or gaming, normal on battery" : "") + @"
 $pnp=[string](Get-NetAdapter -Name %NAME% -ErrorAction SilentlyContinue).PnPDeviceID; if (-not $pnp) { $pnp='(no adapter)' }
 if ($pnp -ne '(no adapter)') { '@@DEVPOWER=' + ((@(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue | Where-Object { $_.InstanceName.StartsWith($pnp,[StringComparison]::OrdinalIgnoreCase) }) | ForEach-Object { [string]$_.Enable }) -join ',') }
 Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue | Where-Object { $_.InstanceName.StartsWith($pnp,[StringComparison]::OrdinalIgnoreCase) -and $_.Enable } | ForEach-Object { $_ | Set-CimInstance -Property @{Enable=$false}; $r+='device power-off: disabled' }
@@ -2895,13 +3245,15 @@ $r -join '; '";
             var dpm = Regex.Match(o ?? "", @"@@DEVPOWER=([^\r\n]*)\r?\n?"); if (dpm.Success) { RecordDevPower(dpm.Groups[1].Value.Trim()); o = o.Remove(dpm.Index, dpm.Length).Trim(); }
             Log.Write("INFO", "System settings: " + (ok ? o : "partly failed: " + o));
             if (ok && Cfg.QosTagGame) lock (StLock) foreach (var exe in Cfg.QosAlwaysExes) St.GameQos[exe.ToLowerInvariant()] = PolicyName(exe, exe.ToLowerInvariant());
-            if (laptop) BatteryReconcile();
+            if (laptop) BatteryFollow(true);
             Save();
         }
 
-        public string RunDns(bool apply)
+        public string RunDns(bool apply, bool automatic = false)
         {
-            string choice; var r = DnsTools.BenchmarkAndMaybeApply(apply && IsAdmin, out choice);
+            bool stopped = false;
+            string choice; var r = DnsTools.BenchmarkAndMaybeApply(() => { stopped = automatic && StopForPause("the DNS check before changing anything"); return apply && IsAdmin && !stopped; }, out choice);
+            if (stopped) return r;   // it runs again once actions resume
             lock (StLock) { St.LastDnsBench = DateTime.UtcNow; St.DnsChoice = choice; }
             Save(); Log.Bench("DNS benchmark", r); Log.Write("DNS", "Benchmark done: " + choice);
             return r;
@@ -2909,16 +3261,19 @@ $r -join '; '";
 
         public string RestoreOriginal()
         {
+            lock (pauseLock) settingsAfterPause = hardenAfterPause = false;   // nothing waiting for the end of a pause may tune the PC again
             Cfg.AutoActions = false; Cfg.UploadLimiter = false; Cfg.TurboDownloads = false; Cfg.Save();
             lock (StLock) St.TurboActive = false;
             RestoreWifiDirect("restoring original settings");
-            if (Wlan.Ok) { Wlan.SetBool(WlanNative.OpBackgroundScan, true); Wlan.SetBool(WlanNative.OpStreamingMode, false); LowLatencyState = "off (original settings restored)"; }
+            BatteryAtExit();   // a game's change on the plan it was made on; the rest is restored below
+            if (Wlan.Ok) { Wlan.SetBool(WlanNative.OpBackgroundScan, true); Wlan.SetBool(WlanNative.OpStreamingMode, false); lowLatencyHeld = false; LowLatencyState = "off (original settings restored)"; }
             var sb = new StringBuilder(); string o;
             bool origMine; lock (StLock) origMine = MineOrUnknown(St.OriginalsCardId);
             if ((St.OriginalProps.Count > 0 || St.OriginalsUnknown) && !origMine) sb.AppendLine("Adapter settings left alone: the saved ones belong to this PC's own card, which isn't in use right now.");
             else if (St.OriginalProps.Count > 0) { Adapter.Restore(St.OriginalProps, out o); sb.AppendLine("Adapter settings restored."); }
             else if (St.OriginalsUnknown) { Adapter.Restore(Profiles.AllKeys.ToDictionary(k => k, k => (string)null), out o); sb.AppendLine("Adapter settings reset to the driver's defaults (the originals were lost)."); }
             var ps = RestoreSystemOriginals(); if (ps != "") sb.AppendLine(ps);
+            BatteryForget();
             var dns = St.OriginalDns.Count > 0 ? "Set-DnsClientServerAddress -InterfaceIndex " + Adapter.IfIndex() + " -ServerAddresses @(" + string.Join(",", St.OriginalDns.Select(Ps.Q)) + ")" : "Set-DnsClientServerAddress -InterfaceIndex " + Adapter.IfIndex() + " -ResetServerAddresses";
             Ps.Run(dns + "; Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AX210_WatchClaude*' } | Remove-NetQosPolicy -Confirm:$false", 60, out o);
             lock (StLock) { St.GameQos.Clear(); foreach (var g in St.Games.Values) g.Prioritized = false; }
@@ -2968,30 +3323,101 @@ $r -join '; '";
 
         public string Reapply()
         {
-            Cfg.AutoActions = true; Cfg.Save(); Harden();
+            Cfg.AutoActions = true; Cfg.Save(); RefreshReleasedLabel(); Harden(); GameChangesSoon("automatic fixes turned on");
             if (!Adapter.CanLockBands) return ApplyBaseProfile("re-applying optimized settings") ? "Optimized adapter settings applied (this adapter doesn't support band locking)." : "Couldn't apply the adapter settings. See the event list.";
             var mode = string.IsNullOrEmpty(St.CurrentMode) ? PreferredBand() : St.CurrentMode;
             bool ok = ApplyMode(mode, "re-applying optimized settings", true);
             return ok ? "Optimized settings applied; now on " + Describe(Wlan.GetConnection()) + "." : "Couldn't apply " + Profiles.Name(mode) + "; rolled back. See the event list.";
         }
 
+        /// The Band test's conclusion. It never changes the band order: 40 seconds per band is a hint, not proof, and 4 pings a
+        /// second can miss short, regular pauses (a 0.1 s pause every 10 s usually slips between them).
+        string BandTestAdvice(string best)
+        {
+            var first = UsableBands.FirstOrDefault(); string why; var fb = first == null ? new List<string>() : FallbackOrder(first, out why);
+            string r = "Best over 40 s: " + best + " GHz.\r\n";
+            if (best == first) return r + "Your first band stays " + first + " GHz." + (fb.Count > 0 ? " If it becomes unusable, the app now steps down to " + string.Join(", then ", fb.Select(b => b + " GHz")) + "." : "");
+            r += "Your band order isn't changed: a 40-second test can miss short or occasional problems. ";
+            return r + (best == "6" ? "Try 6 GHz in the tray menu runs a longer comparison and, if 6 GHz holds up, a one-day trial." : "To make " + best + " GHz your first choice, change the band order in Settings.");
+        }
+
+        /// Ends the Band test on the band it started on (40 seconds per band is a hint, not proof). If that band doesn't work
+        /// now, it ends on the best measured one that does: a failed switch only rolls back to whichever was tested last.
+        /// Returns a line for the report when it isn't back on the starting band.
+        string BandTestReturn(string start, bool startFailed, List<string> ranked)
+        {
+            var band = Profiles.BandOf(start);
+            if (!startFailed && ApplyMode(start, "band test finished", false)) return "";
+            bool moved = false;
+            foreach (var b in ranked.Where(x => x != band))
+            {
+                moved = (Profiles.BandOf(St.CurrentMode) == b && Wlan.GetConnection().Band == b) || ApplyMode(b, band + " GHz doesn't work right now, so the best other band", false);
+                if (moved) break;
+            }
+            if (!moved && ApplyMode(start, "band test finished, trying once more", false)) return "";
+            return band + " GHz didn't work just now, so the test couldn't go back to it. Connection now: " + Describe(Wlan.GetConnection()) + ".";
+        }
+
+        /// What the checks before, during and after one band's measurement saw (First: the connection when it started).
+        sealed class BandWatch
+        {
+            public string Band; public ConnInfo First; public bool Left, Moved, Strayed, Cable;
+            /// Why this band can't be ranked, or null.
+            public string Problem { get { return Moved ? "the PC changed networks" : Cable ? "Ethernet carried the traffic" : Strayed ? "the card was on an avoided access point or channel" : Left ? "the card didn't stay on " + Band + " GHz" : null; } }
+        }
+        void CheckBand(BandWatch s, ConnInfo w)
+        {
+            if (!w.Connected) s.Left = true;
+            else if (s.First.Connected && w.Ssid != s.First.Ssid) s.Moved = true;
+            else if (w.Band != s.Band && w.Band != "?") s.Left = true;   // 6 GHz mode is dual band: the card can hop mid-measurement
+            else if (IsAvoidBssid(w.Bssid) || (w.Band == s.Band && !ChannelOk(w.Band, w.Channel))) s.Strayed = true;   // the app wouldn't stay there
+            if (Wired.Active(Adapter.Guid) != null) s.Cable = true;   // the pings don't go over Wi-Fi then
+        }
+        /// Saves the scores for choosing a fallback band if every band was measured on a home network; false if not. (Another
+        /// network says nothing about home. A router can use a separate name for each band, so there can be several.)
+        /// kept: an earlier result for this card and home is still used, because it's under 30 days old and covers more bands.
+        bool SaveBandScores(Dictionary<string, double> scores, ICollection<string> nets, out DateTime? kept)
+        {
+            kept = null;
+            if (!nets.All(IsHome)) return false;
+            lock (StLock)
+                if (St.BandScores != null && St.BandScores.Count > scores.Count && (DateTime.UtcNow - St.BandScoresAt).TotalDays <= 30 && SameCard(St.BandScoresCard, Adapter.InstanceId)
+                    && (St.BandScoresHome ?? "").Split('\n').Any(nets.Contains) && SameOrder(St.BandScores, scores)) { kept = St.BandScoresAt; return true; }
+            lock (StLock) { St.BandScores = scores; St.BandScoresAt = DateTime.UtcNow; St.BandScoresCard = Adapter.InstanceId; St.BandScoresHome = string.Join("\n", nets); }
+            return true;
+        }
+        /// The older, fuller result only stays if the bands both tests measured come out in the same order: fresh evidence
+        /// that contradicts it wins, even though it covers fewer bands. Two bands only count as ordered when they're clearly
+        /// apart (over 3 points and 10%), so near-equal scores swapping places in a re-test is just noise.
+        static bool SameOrder(Dictionary<string, double> older, Dictionary<string, double> newer)
+        {
+            Func<double, double, int> side = (x, y) => Math.Abs(x - y) > Math.Max(3, 0.1 * Math.Max(Math.Abs(x), Math.Abs(y))) ? Math.Sign(x - y) : 0;
+            var both = newer.Keys.Where(older.ContainsKey).ToList();
+            return both.All(a => both.All(b => side(older[a], older[b]) * side(newer[a], newer[b]) >= 0));
+        }
+
         public string BandTest()
         {
             if (InGame) return "Close " + CurrentGame + " first — the band test drops the connection a few times.";
-            var gw = Adapter.Gateway(); var sb = new StringBuilder(); var start = St.CurrentMode;
+            var gw = Adapter.Gateway(); var sb = new StringBuilder(); var start = string.IsNullOrEmpty(St.CurrentMode) ? PreferredBand() : St.CurrentMode; var failed = new HashSet<string>(); var nets = new HashSet<string>();   // nets: the networks the bands were measured on
             var results = new List<Tuple<string, LatStats, LatStats, string, double>>();
             if (!Adapter.CanLockBands) return "This adapter's driver doesn't support Intel band locking, so the band test can't switch bands.";
+            if (Wired.Active(Adapter.Guid) != null) return "Band test not run: Ethernet carries the traffic right now, so Wi-Fi can't be measured.";
             foreach (var b in new[] { "5", "6", "2.4" }.Where(BandAvailable))
             {
-                if (!ApplyMode(b, "band test", false)) { results.Add(Tuple.Create(b, (LatStats)null, (LatStats)null, "unusable: " + AvoidSummary(), 1e9)); continue; }
+                if (!ApplyMode(b, "band test", false)) { failed.Add(b); results.Add(Tuple.Create(b, (LatStats)null, (LatStats)null, "unusable: " + AvoidSummary(), 1e9)); continue; }
                 Thread.Sleep(8000);
                 var c = Wlan.GetConnection(); gw = Adapter.Gateway();
-                bool left = c.Band != b && c.Band != "?", measuring = true;   // 6 GHz mode is dual band: the card can hop mid-measurement
-                var watch = new Thread(() => { while (measuring) { var w = Wlan.GetConnection(); if (!w.Connected || (w.Band != b && w.Band != "?")) left = true; Thread.Sleep(3000); } }) { IsBackground = true };
+                bool measuring = true; var seen = new BandWatch { Band = b, First = c };
+                CheckBand(seen, c);
+                var watch = new Thread(() => { while (measuring) { try { CheckBand(seen, Wlan.GetConnection()); } catch { } Thread.Sleep(3000); } }) { IsBackground = true };
                 watch.Start();
                 var r = Tests.MeasureMany(new[] { gw, "1.1.1.1" }, 40, 250, Cfg.StallMs);
                 measuring = false; watch.Join(5000);
-                if (left) { results.Add(Tuple.Create(b, (LatStats)null, (LatStats)null, "the card didn't stay on " + b + " GHz during the test, so it isn't ranked", 1e9)); continue; }
+                CheckBand(seen, Wlan.GetConnection());
+                string unranked = seen.Problem;
+                if (unranked != null) { results.Add(Tuple.Create(b, (LatStats)null, (LatStats)null, unranked + " during the test, so it isn't ranked", 1e9)); continue; }
+                nets.Add(c.Ssid ?? "");
                 double score = r[0].P95 + 0.5 * r[1].P95 + 50 * (r[0].LossPct + r[1].LossPct) + 15 * r[0].Stalls;
                 double rp = RetryPct(38);   // this band's frames only (counters don't carry across a switch)
                 results.Add(Tuple.Create(b, r[0], r[1], Describe(c) + string.Format(", link {0}/{1} Mbps", c.RxMbps, c.TxMbps) + (rp >= 0 ? string.Format(", {0:0}% of frames resent", rp) : ""), score));
@@ -3003,11 +3429,18 @@ $r -join '; '";
                 if (t.Item2 != null) { sb.AppendLine("           router:   " + t.Item2); sb.AppendLine("           internet: " + t.Item3); }
             }
             var best = results.Where(t => t.Item2 != null).OrderBy(t => t.Item5).FirstOrDefault();
-            if (best == null) { ApplyMode(start, "band test finished", false); sb.AppendLine("No band was usable; restored the starting setup."); return sb.ToString(); }
-            var order = new List<string> { best.Item1 }; order.AddRange(results.Where(t => t.Item2 != null && t.Item1 != best.Item1).OrderBy(t => t.Item5).Select(t => t.Item1)); order.AddRange(new[] { "5", "6", "2.4" }.Where(b => !order.Contains(b)));
-            Cfg.BandOrder = order; Cfg.Save();
-            ApplyMode(best.Item1, "band test winner", false);
-            sb.AppendLine("Winner: " + best.Item1 + " GHz. New band order: " + string.Join(" > ", order));
+            if (best == null)
+            {
+                bool restored = ApplyMode(start, "band test finished", false);
+                sb.AppendLine(restored ? "No band was usable; restored the starting setup." : "No band was usable, and going back to " + Profiles.Name(start) + " didn't work either. Connection now: " + Describe(Wlan.GetConnection()) + ".");
+                return sb.ToString();
+            }
+            DateTime? kept; bool atHome = SaveBandScores(results.Where(t => t.Item2 != null).ToDictionary(t => t.Item1, t => t.Item5), nets, out kept);
+            Save();
+            var end = BandTestReturn(start, failed.Contains(Profiles.BandOf(start)), results.Where(t => t.Item2 != null).OrderBy(t => t.Item5).Select(t => t.Item1).ToList());
+            sb.AppendLine(atHome ? BandTestAdvice(best.Item1) : "There's no recommendation, and these scores aren't saved, because not every band was measured on your home network.");
+            if (kept != null) sb.AppendLine("Not every band could be ranked, so the app keeps using the fuller Band test from " + kept.Value.ToLocalTime().ToString("MMM d") + " to choose a fallback.");
+            if (end != "") sb.AppendLine(end);
             return sb.ToString();
         }
 
@@ -3059,7 +3492,8 @@ $r -join '; '";
                     streaming = session != null && session.Streaming, homeNetworks = HomeNetworks.Count, updateAvailable = AvailableUpdate ?? "", version = Program.Version,
                     router = new { available = Router.Available, model = Router.Model, internet = Router.WanStatus, uptimeSec = Router.UptimeSec, wanRxMbps = Math.Round(Router.WanRxMbps, 1), wanTxMbps = Math.Round(Router.WanTxMbps, 1), othersRxMbps = Math.Round(OthersRxMbps, 1), othersTxMbps = Math.Round(OthersTxMbps, 1) },
                     link = new { retryPct = Math.Round(RetryPct(60), 1), explain = LinkExplain, radio = RouterRadioSummary() },
-                    tcpEphemeral = TcpInUse, tcpTop = TcpTop, sixGhzRetest = SixStatusText()
+                    tcpEphemeral = TcpInUse, tcpTop = TcpTop, sixGhzRetest = SixStatusText(),
+                    driverCpu = new { avgPct = Math.Round(DpcAvg, 2), busiestCorePct = Math.Round(DpcPeak, 2) }
                 };
                 Json.WriteAtomic(Paths.StatusFile, Json.Pretty(Json.S().Serialize(o)));
             }
@@ -3069,6 +3503,12 @@ $r -join '; '";
         {
             try { foreach (var f in Directory.GetFiles(Paths.Samples, "*.csv")) if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-Cfg.KeepSampleDays)) File.Delete(f); } catch { }
             lock (StLock) foreach (var k in St.Quarantine.Where(x => x.Value < DateTime.UtcNow).Select(x => x.Key).ToList()) St.Quarantine.Remove(k);
+            PruneRankStats();
+        }
+        void PruneRankStats()
+        {
+            var oldest = RankDay(DateTime.UtcNow.AddDays(-RankDays));
+            lock (StLock) foreach (var k in St.RankStats.Keys.Where(x => { var p = x.Split('\n'); return p.Length != 4 || string.CompareOrdinal(p[3], oldest) < 0; }).ToList()) St.RankStats.Remove(k);
         }
     }
 
@@ -3092,6 +3532,7 @@ $r -join '; '";
             m.Items.Add("Network checkup", null, (s, e) => Checkup());
             m.Items.Add("Latency test (30 s)", null, (s, e) => Latency()); m.Items.Add("Speed test", null, (s, e) => Speed());
             m.Items.Add("Band test (~4 min)", null, (s, e) => BandTest()); m.Items.Add("Stability test (10 min)", null, (s, e) => Stability());
+            m.Items.Add("Driver latency test (30 s)", null, (s, e) => DriverLatencyTest());
             if (Adapter.Supports6) m.Items.Add("Try 6 GHz (~6 min)", null, (s, e) => SixTest());
             m.Items.Add("DNS benchmark", null, (s, e) => Dns());
             m.Items.Add("This week's summary", null, (s, e) => Run("Weekly summary", () => wd.WeeklySummaryText(true)));
@@ -3150,7 +3591,7 @@ $r -join '; '";
         /// version must be able to start right away.
         void ExitApp(string why, bool userExit)
         {
-            ni.Visible = false; if (userExit) ExitFlag.Set(); wd.RestoreWifiDirect("app exited"); wd.Save(); Log.Write("START", why); ExitThread();
+            ni.Visible = false; if (userExit) ExitFlag.Set(); Watchdog.DriverLatencyCleanup(); wd.Closing = true; wd.RestoreWifiDirect("app exited"); wd.BatteryAtExit(); wd.Save(); Log.Write("START", why); ExitThread();
         }
         void OnUi(Action a) { try { if (ui.IsHandleCreated) ui.BeginInvoke(a); } catch { } }
         internal static Icon MakeIcon(Color c, int size = 32) { return Brand.StatusIcon(size, c); }
@@ -3213,6 +3654,11 @@ $r -join '; '";
             Run("Driver rollback", () => wd.RollbackDriver(v));
         }
         public void Dns() { Run("DNS benchmark", () => wd.RunDns(true)); }
+        public void DriverLatencyTest()
+        {
+            if (!wd.IsAdmin) { MessageBox.Show("The driver latency test needs administrator rights.", "AX210_WatchClaude"); return; }
+            Run("Driver latency test", wd.DriverLatencyTest);
+        }
         public void Stability() { if (MeteredOk("The stability test downloads in short bursts for 10 minutes.")) Run("Stability test", () => wd.StabilityTest(10)); }
         public void BandTest()
         {
@@ -3229,8 +3675,7 @@ $r -join '; '";
         public void OpenLogs() { try { Process.Start("explorer.exe", Paths.Data); } catch { } }
         public void TogglePause()
         {
-            if (wd.Paused) { wd.Paused = false; Log.Write("INFO", "Automatic actions resumed"); }
-            else { wd.Paused = true; wd.PausedUntil = DateTime.Now.AddHours(1); Log.Write("INFO", "Automatic actions paused for 1 hour"); }
+            if (wd.Paused) wd.Resume(); else wd.Pause(TimeSpan.FromHours(1));
             if (form != null && !form.IsDisposed) form.RefreshView();
         }
     }
@@ -3397,7 +3842,7 @@ $r -join '; '";
                 { string g; sb.AppendLine(string.Format("  test {0,-5} {1}  <- {2}", gd.IsGamePath(tp, gcfg, out g), g, tp)); }
                 string gn, gp; bool nm; sb.AppendLine("Game running right now: " + (gd.Detect(gcfg, out gn, out gp, out nm) ? GameList.DisplayName(gn) : "none"));
                 sb.AppendLine("Latency 5 s: " + Tests.Measure(gw, 5, 250, 100));
-                if (dns) { string choice; sb.AppendLine(DnsTools.BenchmarkAndMaybeApply(false, out choice)); sb.AppendLine("Would choose: " + choice); }
+                if (dns) { string choice; sb.AppendLine(DnsTools.BenchmarkAndMaybeApply(() => false, out choice)); sb.AppendLine("Would choose: " + choice); }
             }
             catch (Exception ex) { sb.AppendLine("EXCEPTION: " + ex); }
             File.WriteAllText(outFile, sb.ToString());

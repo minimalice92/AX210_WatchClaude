@@ -450,7 +450,7 @@ namespace AX210WatchClaude
             lock (StLock) { St.Incidents.Add(new IncidentRec { Time = DateTime.UtcNow, Kind = "chmove", Title = "Router changed channel", Key = band + "|" + from, Detail = from + " → " + to }); if (St.Incidents.Count > 600) St.Incidents.RemoveRange(0, St.Incidents.Count - 500); }
             var b = CurrentBeacon; int width = b != null ? b.Width : 20, n = NeighboursAround(band, to, width, Conn.Ssid); bool bad = !ChannelOk(band, to);
             Log.Write("CONN", "The router moved its " + band + " GHz radio from channel " + from + " to " + to + (dropped ? ", which dropped the connection" : "") +
-                (bad ? "; that channel is on the avoid list, so the app moves off it" : n >= 10 ? "; " + n + " other networks are around that channel" : ""));
+                (bad ? "; that channel is on the avoid list" + (MayAct ? ", so the app moves off it" : PausedOnly ? ", but actions are paused, so the app won't move off it until they resume" : ", but automatic fixes are off, so the app won't move off it") : n >= 10 ? "; " + n + " other networks are around that channel" : ""));
             if (bad) nudge.Set();   // the placement check acts on its next pass
             else if (n >= 10 || (b != null && b.LoadPct >= 70))
                 Note("chbusy", "Router moved to a busy channel", "Your router moved its " + band + " GHz radio to channel " + to + (n >= 10 ? ", where " + n + " other networks are" : "") +
@@ -541,7 +541,7 @@ namespace AX210WatchClaude
                 // background scanning is off in low-latency mode, so the list may be minutes old: one scan first (never in a game)
                 if (InGame) return;
                 Wlan.Scan(); Thread.Sleep(4000);
-                if (InGame) return;
+                if (InGame || StopForPause("moving off a poor link")) return;
                 var list = Wlan.GetBssList(); var self = list.FirstOrDefault(x => x.Bssid == c.Bssid);
                 int cur = self != null && self.AgeSeconds < 30 ? self.Rssi : c.Rssi;   // the same scan's reading for both, where there is one
                 var cand = list.Where(x => x.Ssid == c.Ssid && x.Bssid != c.Bssid && x.Band == c.Band && SameMaker(x.Bssid, c.Bssid) && !IsAvoidBssid(x.Bssid) && ChannelOk(x.Band, x.Channel) && !IsQuarantined(x.Band + "|" + x.Channel) && x.AgeSeconds < 30
@@ -818,6 +818,7 @@ namespace AX210WatchClaude
             }
             if (InGame || (trigger == "scheduled" && IdleMinutes() < 2)) return Done6(false, "stopped before switching: someone started using the PC", trigger, true);
             if (resumedAt > started) return Done6(false, "stopped before switching: the PC went to sleep during the test", trigger, true);
+            if (trigger == "scheduled" && StopForPause("the 6 GHz re-test")) return Done6(false, "stopped before switching: automatic actions were turned off or paused", trigger, true);
             lock (StLock) St.ModeFailedUntil.Remove("6");   // a fresh look, even after an earlier failure
             SetProgress("switching to 6 GHz (step 2 of 4)", 250);
             var switchAt = DateTime.Now;
@@ -841,6 +842,12 @@ namespace AX210WatchClaude
             {
                 bool back = !InGame && ApplyMode(startMode, "6 GHz re-test stopped: the PC slept during it", false); if (!back) sixRevertTo = startMode;
                 return Done6(false, "stopped: the PC went to sleep during the test; " + (back ? "back on " : "going back to ") + startBand + " GHz", trigger, true);
+            }
+            if (trigger == "scheduled" && StopForPause("the 6 GHz re-test"))   // an automatic test mustn't leave a change behind: undoing its switch is part of it
+            {
+                if (crashed) lock (StLock) St.ModeFailedUntil["6"] = DateTime.UtcNow.AddDays(SixDays);
+                bool back = !InGame && ApplyMode(startMode, "6 GHz re-test stopped: automatic actions were turned off or paused", false); if (!back) sixRevertTo = startMode;
+                return Done6(false, "stopped: automatic actions were turned off or paused during the test" + (crashed ? " (the driver had crashed on 6 GHz)" : "") + "; " + (back ? "back on " : "going back to ") + startBand + " GHz", trigger, !crashed);
             }
             double s0 = SixScore(a, 2), s6 = SixScore(b, 3), r0 = a[0].Stalls / 2.0, r6 = b[0].Stalls / 3.0;
             var detail = string.Format("{0} GHz: router p95 {1:0} ms, {2} stalls in 2 min, loss {3:0.#}% (score {4:0}) · 6 GHz: router p95 {5:0} ms, {6} stalls in 3 min, loss {7:0.#}% (score {8:0}){9}",

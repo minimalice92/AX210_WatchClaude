@@ -168,11 +168,14 @@ begin
     Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
     if RestoreSettings then
     begin
-      UninstallProgressForm.StatusLabel.Caption := 'Restoring your Wi-Fi settings (Wi-Fi may drop for a few seconds)…';
+      UninstallProgressForm.StatusLabel.Caption := 'Restoring your Wi-Fi settings (Wi-Fi may drop for a few seconds; right after a game this can take up to 3 minutes)…';
       Exec(Exe, '--restore-original', '', SW_HIDE, ewWaitUntilTerminated, Code);
     end
     else
+    begin
+      UninstallProgressForm.StatusLabel.Caption := 'Removing the app''s rules and turning Wi-Fi Direct back on (right after a game this can take up to 3 minutes)…';
       Exec(Exe, '--cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    end;
   end;
   if (CurUninstallStep = usPostUninstall) and DeleteData then
   begin

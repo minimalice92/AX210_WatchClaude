@@ -497,6 +497,7 @@ namespace AX210WatchClaude
             Btn(bar, "", "Speed test", false, () => app.Speed());
             Btn(bar, "", "Band test", false, () => app.BandTest());
             Btn(bar, "", "Stability test", false, () => app.Stability());
+            Btn(bar, "\uE950", "Driver latency", false, () => app.DriverLatencyTest());
             Btn(bar, "", "DNS benchmark", false, () => app.Dns());
             Btn(bar, "", "Open logs", false, () => app.OpenLogs());
             bPause = Btn(bar, "", "Pause 1 h", false, () => app.TogglePause());
@@ -576,6 +577,12 @@ namespace AX210WatchClaude
         static InfoCard.Row R(string k, string v, Color? c = null, bool bold = false) { return new InfoCard.Row { K = k, V = v, C = c, Bold = bold }; }
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Ui.DarkTitle(Handle, T.Dark); }
 
+        string FallbackText()
+        {
+            var first = wd.UsableBands.FirstOrDefault(); if (first == null) return "—";
+            string why; var fb = wd.FallbackOrder(first, out why);
+            return fb.Count == 0 ? "none" : string.Join("  ›  ", fb.Select(b => b + " GHz")) + "  ·  " + why;
+        }
         static string Clock(TimeSpan t) { if (t < TimeSpan.Zero) t = TimeSpan.Zero; return string.Format("{0}:{1:00}", (int)t.TotalMinutes, t.Seconds); }
         /// Breaks a long line for a tooltip.
         static string Wrap(string s, int width)
@@ -594,7 +601,7 @@ namespace AX210WatchClaude
         }
         string WatchdogText()
         {
-            return !wd.IsAdmin ? "monitor only (not elevated)" : !wd.Cfg.AutoActions ? "monitor only (auto actions off)" : wd.Paused ? "paused until " + wd.PausedUntil.ToString("HH:mm") : wd.Busy != "" ? "busy: " + wd.Busy : "watching";
+            return !wd.IsAdmin ? "monitor only (not elevated)" : !wd.Cfg.AutoActions ? "monitor only (auto actions off)" : wd.Paused ? "paused until " + wd.PausedUntil.ToString("HH:mm") + ", watching only (crash protection off)" : wd.Busy != "" ? "busy: " + wd.Busy : "watching";
         }
 
         public void RefreshView()
@@ -606,7 +613,7 @@ namespace AX210WatchClaude
             var pills = new List<Tuple<string, Color>>();
             if (wd.InGame) { var s0 = wd.Session; pills.Add(Tuple.Create(wd.CurrentGame + (s0 != null ? " · " + (int)(DateTime.Now - s0.Start).TotalMinutes + " min" : ""), T.Purple)); }
             if (wd.St.TurboActive) pills.Add(Tuple.Create("Fast-download mode", T.Accent));
-            if (wd.St.WifiDirectDisabled.Count > 0) pills.Add(Tuple.Create("Wi-Fi Direct paused", T.Sub));
+            var wfdPill = wd.WifiDirectPill; if (wfdPill != null) pills.Add(Tuple.Create(wfdPill, T.Sub));
             if (wd.WiredName != null) pills.Add(Tuple.Create("Ethernet in use", T.Sub));
             if (wd.Metered) pills.Add(Tuple.Create("Metered", T.Warn));
             var upd = wd.AvailableUpdate; if (upd != null) pills.Add(Tuple.Create("Update " + upd + " available", T.Accent));
@@ -645,6 +652,7 @@ namespace AX210WatchClaude
                 R("Link", up && wd.LinkExplain != "" ? wd.LinkExplain : "—"),
                 R("Band mode", !Adapter.CanLockBands ? "not supported by this adapter's driver" : Profiles.Name(wd.St.CurrentMode) + (Profiles.BandOf(wd.St.CurrentMode) == "6" ? " preferred (5 and 2.4 GHz allowed)" : "") + "  ·  preferred " + wd.PreferredBand() + " GHz"),
                 R("Band order", string.Join("  ›  ", wd.UsableBands.Select(b => b + " GHz"))),
+                R("Fallback", FallbackText()),
                 R("Avoiding", wd.AvoidSummary()),
                 R("Low-latency mode", ll == "" ? (wd.IsAdmin ? "pending" : "needs admin") : ll, ll.Contains("ON") || ll.Contains("OFF") ? (Color?)T.Warn : null) });
             int c24 = wd.CrashCount(24), c7 = wd.CrashCount(168);

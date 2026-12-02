@@ -87,10 +87,14 @@ namespace AX210WatchClaude
         /// Installer hook: ask the running copy to exit cleanly (restores Wi-Fi Direct), then make sure it's gone.
         public static void StopRunning()
         {
+#if TESTS
+            Seam.Block("stopping the running app");
+#endif
             Signal(ExitName);
             int self = Process.GetCurrentProcess().Id; var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 8000 && Process.GetProcessesByName("AX210_WatchClaude").Any(p => p.Id != self)) Thread.Sleep(250);
             foreach (var p in Process.GetProcessesByName("AX210_WatchClaude").Where(p => p.Id != self)) try { p.Kill(); p.WaitForExit(5000); } catch { }
+            Watchdog.DriverLatencyCleanup();   // a copy that had to be killed couldn't stop its own trace
         }
     }
 
@@ -101,6 +105,9 @@ namespace AX210WatchClaude
 
         static int Run(string exe, string args, out string output)
         {
+#if TESTS
+            return Seam.Exe(exe, args, out output);
+#endif
             output = "";
             try
             {
@@ -188,7 +195,7 @@ namespace AX210WatchClaude
         {
             try
             {
-                var wd = new Watchdog(); wd.Init();
+                var wd = new Watchdog(); wd.Init(); wd.PrepareUninstall();
                 var r = wd.RestoreOriginal();
                 wd.Cfg.AutoActions = true; wd.Cfg.Save();   // a later reinstall that keeps the data starts in normal mode
                 Log.Write("ACTION", "Uninstall: " + r.Replace("\r\n", " "));
@@ -199,8 +206,12 @@ namespace AX210WatchClaude
         /// Uninstall, always: game-priority / upload-limit rules removed, Wi-Fi Direct back on.
         public static void Cleanup()
         {
-            try { var wd = new Watchdog(); wd.Init(); wd.RestoreWifiDirect("uninstall"); wd.RestoreRandomization("uninstall"); } catch { }
+            Watchdog.DriverLatencyCleanup();
             string o; Ps.Run("Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AX210_WatchClaude*' } | Remove-NetQosPolicy -Confirm:$false", 60, out o);
+            Watchdog wd = null;
+            try { wd = new Watchdog(); wd.Init(); wd.PrepareUninstall(); wd.RestoreRandomization("uninstall"); } catch { }
+            try { if (wd != null) wd.BatteryAtExit(); } catch { }   // laptops: a game's battery change saved by a run that ended during the game
+            try { if (wd != null) wd.RestoreWifiDirectForUninstall(180); } catch { }   // last: it can wait up to 3 minutes for a late adapter
         }
     }
 

@@ -167,14 +167,15 @@ namespace AX210WatchClaude
             lock (StLock) { if (DriverVersion != "?" && Adapter.IsIntel && !St.DriverStats.ContainsKey(DriverVersion)) St.DriverStats[DriverVersion] = new DriverStat { FirstSeen = DateTime.UtcNow }; }
             if (CanAct)
             {
-                if (St.WifiDirectDisabled.Count > 0) ThreadPool.QueueUserWorkItem(_ => RestoreWifiDirect("left paused by the previous run"));
-                ThreadPool.QueueUserWorkItem(_ => { ApplyUploadLimiter(false); BackupDriver(); });
+                StartupWifiDirect();
+                ThreadPool.QueueUserWorkItem(_ => { DriverLatencyCleanup(); ApplyUploadLimiter(false); BackupDriver(); });
             }
         }
 
         void FeaturesTick(ConnInfo c)
         {
             var now = DateTime.Now; double dt = lastFeatTick == default(DateTime) ? 0 : (now - lastFeatTick).TotalSeconds; lastFeatTick = now;
+            WifiDirectRetryTick();
             try   // throughput on the Wi-Fi adapter
             {
                 var ni = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => string.Equals(n.Id, Adapter.Guid.ToString("B"), StringComparison.OrdinalIgnoreCase));
@@ -210,20 +211,17 @@ namespace AX210WatchClaude
         void OnGameStarted(string game, bool streaming)
         {
             session = new GameSession { Game = game, Streaming = streaming };
-            int gen = Interlocked.Increment(ref wfdGen);
             // Streaming/VR: no Wi-Fi Direct pause. Quest users often stream through Windows' Mobile Hotspot, and wireless
             // displays use Wi-Fi Direct too; pausing it would cut them off.
-            if (Cfg.SuspendWifiDirectWhileGaming && MayChange && !streaming && WiredName == null) ThreadPool.QueueUserWorkItem(_ => SuspendWifiDirect(gen));
-            ThreadPool.QueueUserWorkItem(_ => BatteryGameBoost(true, gen));
+            GameChangesSoon(streaming ? game + " is streaming" : game + " started");
             MeshHoldStart();
         }
 
-        void OnGameEnded(string game)
+        /// anotherStarts: the next game starts right away and queues the changes itself, so nothing is turned on for a moment.
+        void OnGameEnded(string game, bool anotherStarts = false)
         {
             var ses = session; session = null;
-            int gen = Interlocked.Increment(ref wfdGen);
-            if (CanAct) ThreadPool.QueueUserWorkItem(_ => RestoreWifiDirect(game + " closed", gen));   // always queued: a pause may still be in flight
-            ThreadPool.QueueUserWorkItem(_ => BatteryGameBoost(false, gen));
+            if (!anotherStarts) GameChangesSoon(game + " closed");
             MeshHoldEnd();
             if (ses == null) return;
             double mins = (DateTime.Now - ses.Start).TotalMinutes; if (mins < 2) return;
@@ -294,15 +292,52 @@ namespace AX210WatchClaude
         }
 
         // ---------- Wi-Fi Direct
-        // Pause and restore run one at a time, and each game start/end bumps wfdGen. A queued pause or restore whose game
-        // event has since been superseded does nothing, so a game that closes while its pause is still running gets
-        // restored, and a quick game switch doesn't restore in the middle of the next game.
-        readonly object wfdLock = new object(); int wfdGen;
-        void SuspendWifiDirect(int gen = -1)
+        // A game's changes (Wi-Fi Direct off, and a laptop's Wi-Fi power saving on battery lifted) follow the state at the
+        // moment the work runs. Every event (a game starting or closing, a stream starting, Pause, Resume, automatic fixes
+        // turned on or off, Ethernet, the option) changes the state first and then queues the work, which runs one at a time. So the last run always sees the latest state,
+        // whatever the order, and no event can cancel what another one needs.
+        readonly object wfdLock = new object();
+        public volatile bool Closing;   // the app is exiting: nothing may turn Wi-Fi Direct off after the final restore
+        internal bool WifiDirectOffWanted { get { var s = session; return s != null && !s.Streaming && Cfg.SuspendWifiDirectWhileGaming && MayChange && WiredName == null && !Closing; } }
+        /// What the status pill shows while the app holds Wi-Fi Direct adapters off: null when it holds none.
+        internal string WifiDirectPill
+        {
+            get
+            {
+                int held; lock (StLock) held = St.WifiDirectDisabled.Count; if (held == 0) return null;
+                return WifiDirectOffWanted ? "Wi-Fi Direct paused"
+                     : Interlocked.Read(ref wfdRetryAt) != long.MaxValue || Volatile.Read(ref wfdBusy) > 0 ? "Wi-Fi Direct turning back on" : "Wi-Fi Direct still off";
+            }
+        }
+        void GameChangesSoon(string why)
+        {
+            if (!CanAct) return;
+            WifiDirectSoon(why);
+            ThreadPool.QueueUserWorkItem(_ => { try { BatteryFollow(false); } catch (Exception ex) { Log.Write("ERROR", "battery power saving: " + ex.Message); } });
+        }
+        void WifiDirectSoon(string why)
+        {
+            Interlocked.Increment(ref wfdBusy);   // queued or running: the pill says it's being turned back on, not "still off"
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { lock (wfdLock) { if (WifiDirectOffWanted) SuspendWifiDirect(); else RestoreWifiDirect(why); } }
+                catch (Exception ex) { Log.Write("ERROR", "Wi-Fi Direct: " + ex.Message); }
+                finally { Interlocked.Decrement(ref wfdBusy); }
+            });
+        }
+        /// A restore that left an adapter off is tried again (RestoreWifiDirect sets when). Called every tick.
+        void WifiDirectRetryTick()
+        {
+            long at = Interlocked.Read(ref wfdRetryAt);
+            if (at == long.MaxValue || at > DateTime.UtcNow.Ticks || !CanAct || Closing) return;
+            Interlocked.Exchange(ref wfdRetryAt, long.MaxValue); WifiDirectSoon(WfdRetry);
+        }
+        /// At start: puts back what a previous run left off (it exited during a game, or an adapter was late).
+        void StartupWifiDirect() { int held; lock (StLock) held = St.WifiDirectDisabled.Count; if (held > 0) GameChangesSoon("left paused by the previous run"); }
+        void SuspendWifiDirect()
         {
             lock (wfdLock)
             {
-                if (gen >= 0 && gen != Volatile.Read(ref wfdGen)) return;
                 string so, se;
                 Ps.Run("$a = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'Microsoft Wi-Fi Direct Virtual Adapter*' -and $_.AdminStatus -eq 'Up' -and $_.Status -ne 'Up' }); " +
                        "$a | Disable-NetAdapter -Confirm:$false; 'WFD:' + (($a | ForEach-Object { $_.InterfaceDescription }) -join '|')", 60, out so, out se);
@@ -311,23 +346,118 @@ namespace AX210WatchClaude
                 if (names.Count > 0)
                 {
                     lock (StLock) St.WifiDirectDisabled = St.WifiDirectDisabled.Union(names).ToList();   // add to, never replace, what's already paused
+                    foreach (var n in names) wfdFirstMiss.Remove(n);   // a new pause: the day starts over for the adapters it turned off
                     Save(); Log.Write("GAME", "Wi-Fi Direct paused for the game (" + names.Count + " virtual adapters)");
                 }
                 else if (!string.IsNullOrWhiteSpace(se)) Log.Write("ERROR", "Couldn't pause Wi-Fi Direct: " + se.Trim());
             }
         }
-        public void RestoreWifiDirect(string why) { RestoreWifiDirect(why, -1); }
-        void RestoreWifiDirect(string why, int gen)
+        /// Puts back what the app turned off, whatever the state: game changes use GameChangesSoon instead.
+        /// Only an adapter that's really on again counts as restored. With the first Wi-Fi Direct adapter off, Windows can leave
+        /// the second out of the adapter list until a minute or two after the first is back, and it then returns still off
+        /// (seen live on Dec 2; it had stayed off since Nov 25). Whatever isn't on yet stays on the list: it's tried again after
+        /// 30 s, then 1, 2, 4, 8, 15 and every 30 minutes, and at the next start. Each new event (a game closing, Resume, a
+        /// setting) starts the waits over. The tries stop once every adapter still off has been off for a day, counted per adapter
+        /// from when it was first found still off; a game's pause starts it over only for the adapters it turned off (one stuck
+        /// for good isn't retried forever, and doesn't stop the retries for another). One that Windows doesn't list at all on 6 tries at least a
+        /// minute apart, while the card is there and Windows lists other Wi-Fi Direct adapters, is gone (a USB adapter
+        /// unplugged, or renamed by a driver change), so the app stops waiting for it. With the card gone (a firmware crash,
+        /// disabled) every Wi-Fi Direct adapter is missing, and they come back with it, so that doesn't count.
+        const string WfdRetry = "trying again";
+        internal const int WfdGoneTries = 6;
+        long wfdRetryAt = long.MaxValue; int wfdTries, wfdBusy, wfdAnyListed = -1; bool wfdNoted, wfdUninstall;
+        readonly Dictionary<string, DateTime> wfdFirstMiss = new Dictionary<string, DateTime>();   // (under wfdLock) per adapter still off: when it was first found so
+        readonly Dictionary<string, Tuple<int, DateTime>> wfdMissing = new Dictionary<string, Tuple<int, DateTime>>();   // (under wfdLock) held adapters Windows doesn't list: tries that counted, and the last
+        /// Uninstall: the restore can't count on the app running again.
+        public void PrepareUninstall() { Closing = true; wfdUninstall = true; }
+        public void RestoreWifiDirect(string why)
         {
             lock (wfdLock)
             {
-                if (gen >= 0 && gen != Volatile.Read(ref wfdGen)) return;   // another game started since
-                List<string> names; lock (StLock) names = St.WifiDirectDisabled.ToList(); if (names.Count == 0) return;
-                string so, se;
-                bool ok = Ps.Run("Get-NetAdapter -IncludeHidden | Where-Object { @(" + string.Join(",", names.Select(Ps.Q)) + ") -contains $_.InterfaceDescription } | Enable-NetAdapter -Confirm:$false", 60, out so, out se);
-                if (ok && string.IsNullOrWhiteSpace(se)) { lock (StLock) St.WifiDirectDisabled.Clear(); Save(); Log.Write("GAME", "Wi-Fi Direct restored (" + why + ")"); }
-                else Log.Write("ERROR", "Couldn't restore Wi-Fi Direct: " + se);
+                if (why != WfdRetry) { wfdTries = 0; wfdNoted = false; }
+                List<string> names; lock (StLock) names = St.WifiDirectDisabled.ToList();
+                if (names.Count == 0) { Interlocked.Exchange(ref wfdRetryAt, long.MaxValue); wfdMissing.Clear(); wfdFirstMiss.Clear(); return; }
+                string so, se, list = "@(" + string.Join(",", names.Select(Ps.Q)) + ")";
+                Ps.Run("$n = " + list + "; Get-NetAdapter -IncludeHidden | Where-Object { $n -contains $_.InterfaceDescription -and $_.AdminStatus -ne 'Up' } | Enable-NetAdapter -Confirm:$false; " +
+                       "$all = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'Microsoft Wi-Fi Direct Virtual Adapter*' -or $n -contains $_.InterfaceDescription }); " +
+                       "$l = @($all | Where-Object { $n -contains $_.InterfaceDescription }); " +
+                       "'WFDUP:' + (($l | Where-Object { $_.AdminStatus -eq 'Up' } | ForEach-Object { $_.InterfaceDescription }) -join '|'); 'WFDSEEN:' + (($l | ForEach-Object { $_.InterfaceDescription }) -join '|'); 'WFDANY:' + $all.Count", 60, out so, out se);
+                Func<string, string> raw = tag => (so ?? "").Split('\n').Select(x => x.Trim()).Where(x => x.StartsWith(tag)).Select(x => x.Substring(tag.Length)).FirstOrDefault();
+                Func<string, List<string>> part = tag => { var l = raw(tag); return l == null ? null : l.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToList(); };
+                var up = part("WFDUP:"); var seen = part("WFDSEEN:"); int any = -1; bool answered = up != null && seen != null && int.TryParse(raw("WFDANY:"), out any);
+                if (!answered) any = -1; if (up == null) up = new List<string>();
+                wfdAnyListed = any;
+                var now = DateTime.UtcNow; var gone = new List<string>();
+                bool counts = answered && any > 0 && !CardMissing;   // Windows lists other Wi-Fi Direct adapters (the missing ones aren't listed), and the card is there
+                if (answered)
+                    foreach (var n in names.Where(x => !up.Contains(x)))
+                    {
+                        if (seen.Contains(n)) { wfdMissing.Remove(n); continue; }
+                        Tuple<int, DateTime> m; wfdMissing.TryGetValue(n, out m);
+                        if (!counts || (m != null && now - m.Item2 < TimeSpan.FromMinutes(1))) continue;   // tries in quick succession count once
+                        int k = (m == null ? 0 : m.Item1) + 1; wfdMissing[n] = Tuple.Create(k, now);
+                        if (k >= WfdGoneTries) gone.Add(n);
+                    }
+                List<string> left;
+                lock (StLock) { St.WifiDirectDisabled = St.WifiDirectDisabled.Where(x => !up.Contains(x) && !gone.Contains(x)).ToList(); left = St.WifiDirectDisabled.ToList(); }
+                foreach (var n in up.Concat(gone)) wfdMissing.Remove(n);
+                if (up.Count > 0 || gone.Count > 0) Save();
+                if (gone.Count > 0)
+                    Log.Write("GAME", "Wi-Fi Direct: " + string.Join(", ", gone) + (gone.Count == 1 ? " was" : " were") + " missing from Windows on " + WfdGoneTries +
+                              " tries over several minutes, while the card and other Wi-Fi Direct adapters were there, so the app stops waiting for " + (gone.Count == 1 ? "it" : "them") +
+                              ". It was probably removed, or renamed by a driver change.");
+                if (left.Count == 0)
+                {
+                    Interlocked.Exchange(ref wfdRetryAt, long.MaxValue); wfdTries = 0; wfdFirstMiss.Clear(); wfdMissing.Clear();
+                    if (up.Count > 0) Log.Write("GAME", wfdNoted ? "Wi-Fi Direct restored: every virtual adapter is back on" : "Wi-Fi Direct restored (" + why + ")");
+                    wfdNoted = false;
+                    return;
+                }
+                foreach (var n in wfdFirstMiss.Keys.Where(k => !left.Contains(k)).ToList()) wfdFirstMiss.Remove(n);
+                foreach (var n in left) if (!wfdFirstMiss.ContainsKey(n)) wfdFirstMiss[n] = now;
+                int[] waits = { 30, 60, 120, 240, 480, 900, 1800 };
+                bool more = !Closing && left.Any(n => now - wfdFirstMiss[n] < TimeSpan.FromDays(1));
+                Interlocked.Exchange(ref wfdRetryAt, more ? now.AddSeconds(waits[Math.Min(wfdTries, waits.Length - 1)]).Ticks : long.MaxValue); wfdTries++;
+                string next = more ? "The app keeps trying until it's on." : wfdUninstall ? "Waiting up to 3 minutes for it before uninstalling." : "The app tries again at its next start.";
+                if (!wfdNoted)
+                {
+                    wfdNoted = true;
+                    if (!answered) Log.Write("ERROR", "Couldn't restore Wi-Fi Direct (" + why + "): " + (string.IsNullOrWhiteSpace(se) ? "no answer from Windows" : se.Trim()) + ". " + next);
+                    else Log.Write("GAME", "Wi-Fi Direct " + (up.Count > 0 ? "partly restored" : "not back on yet") + " (" + why + "): " + left.Count + " of " + names.Count +
+                                   " virtual adapters still off. Windows can bring one back a minute or two after the other. " + next);
+                }
+                else if (!more && !Closing) Log.Write("GAME", "Wi-Fi Direct: " + left.Count + " virtual adapter" + (left.Count == 1 ? " is" : "s are") + " still off after a day of tries. " + next);
             }
+        }
+        /// Uninstall: nothing runs after it, so it waits for a late adapter (up to `seconds`) instead of leaving it off.
+        /// It stops early when Windows lists no Wi-Fi Direct adapter at all (the card is gone or disabled): waiting can't help then.
+        public void RestoreWifiDirectForUninstall(int seconds, int pollMs = 10000)
+        {
+            PrepareUninstall(); var sw = Stopwatch.StartNew();
+            RestoreWifiDirect("uninstall");
+            Func<int> held = () => { lock (StLock) return St.WifiDirectDisabled.Count; };
+            while (held() > 0 && sw.Elapsed.TotalSeconds < seconds && Volatile.Read(ref wfdAnyListed) != 0) { Thread.Sleep(pollMs); RestoreWifiDirect(WfdRetry); }
+            if (held() > 0) Log.Write("GAME", "Uninstall: Wi-Fi Direct is still off. Mobile Hotspot and casting to a screen need it: turn it on in Device Manager (View › Show hidden devices, then Network adapters).");
+        }
+        /// The checkup's Wi-Fi Direct row. raw: each virtual adapter Windows lists, as "name=Up" or "name=Down", separated
+        /// by "|". held: the adapters the app has turned off and not yet seen back on (one coming back late isn't listed at
+        /// all for a minute or two). offWanted: a game wants them off right now.
+        internal static string WifiDirectRow(string raw, ICollection<string> held, bool offWanted, bool option)
+        {
+            var listed = new Dictionary<string, string>();
+            foreach (var p in (raw ?? "").Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+            { int i = p.LastIndexOf('='); if (i > 0) listed[p.Substring(0, i).Trim()] = p.Substring(i + 1).Trim(); }
+            var names = listed.Keys.Union(held).ToList();
+            if (names.Count == 0) return "not present";
+            var off = names.Where(n => { string s; return !listed.TryGetValue(n, out s) || s != "Up"; }).ToList();
+            int mine = off.Count(held.Contains), other = off.Count - mine;
+            Func<int, string> of = k => names.Count > 1 ? k + " of " + names.Count + " virtual adapters" : "the virtual adapter";
+            string state = off.Count == 0 ? (names.Count > 1 ? "on (" + names.Count + " virtual adapters)" : "on")
+                         : mine > 0 && offWanted ? "off for the game"
+                         : mine > 0 ? of(mine) + " off; the app is turning " + (mine == 1 ? "it" : "them") + " back on (Windows can bring one back a minute or two after the other)" +
+                                      (other > 0 ? "; " + other + " more off, not by the app" : "")
+                         : of(other) + " off, not by the app. Windows uses Wi-Fi Direct for Mobile Hotspot and casting to a screen";
+            return state + (option ? " · turned off automatically during games" : "");
         }
 
         // ---------- bandwidth guard
@@ -432,6 +562,9 @@ namespace AX210WatchClaude
             bool reboot, ok; int err; string why;
             using (Adapter.Work())   // the card goes away while Windows installs the driver: not a crash
             {
+#if TESTS
+            Seam.Block("installing a driver");
+#endif
                 ok = Native2.UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, inf, 1 /* INSTALLFLAG_FORCE */, out reboot);
                 err = Marshal.GetLastWin32Error();
                 if (ok) WaitForBand(Profiles.BandOf(St.CurrentMode), 120, out why);
@@ -496,7 +629,7 @@ namespace AX210WatchClaude
                 if (!end) return false;
                 var reason = InGame ? CurrentGame + " started" : !Cfg.TurboDownloads ? "fast downloads turned off" : "the download finished";
                 bool game = InGame;
-                return RunAction("Leaving fast-download mode", () => { lock (StLock) St.TurboActive = false; Save(); ApplyMode(PreferredBand(), reason + " — back to the gaming band", true); });
+                return RunAction("Leaving fast-download mode", () => { var to = PreferredBand(); lock (StLock) St.TurboActive = false; Save(); ApplyMode(to, reason + " — back to the gaming band", true); });
             }
             if (!Cfg.TurboDownloads || InGame || !BandAvailable("6") || Profiles.BandOf(St.CurrentMode) == "6" || ModeBlocked("6") || RxMbps < Cfg.TurboRxMbps) { turboSince = null; return false; }
             if (turboSince == null) { turboSince = now; return false; }
@@ -510,7 +643,8 @@ namespace AX210WatchClaude
         {
             switch (name)
             {
-                case "wfd": Cfg.SuspendWifiDirectWhileGaming = on; Cfg.Save(); if (!on) RestoreWifiDirect("option turned off"); else if (InGame) SuspendWifiDirect(); return "Pause Wi-Fi Direct while gaming: " + (on ? "on" : "off");
+                case "wfd": Cfg.SuspendWifiDirectWhileGaming = on; Cfg.Save(); GameChangesSoon(on ? "option turned on" : "option turned off");
+                    return "Pause Wi-Fi Direct while gaming: " + (on ? "on" : "off") + (on && InGame && PausedOnly ? " (applies when actions resume)" : "");
                 case "reports": Cfg.SessionReports = on; Cfg.Save(); return "Game session reports: " + (on ? "on" : "off");
                 case "guard": Cfg.BandwidthGuard = on; Cfg.Save(); return "Download warnings while gaming: " + (on ? "on" : "off");
                 case "upload": Cfg.UploadLimiter = on; Cfg.Save(); return ApplyUploadLimiter(true);
@@ -595,7 +729,7 @@ namespace AX210WatchClaude
                    "$x.wifipower=((powercfg /query SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a | Select-String 'Current AC Power Setting Index') -replace '.*:\\s*','').Trim(); " +
                    "$x.aspm=((powercfg /query SCHEME_CURRENT 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 | Select-String 'Current AC Power Setting Index') -replace '.*:\\s*','').Trim(); " +
                    "$x.autotune=((netsh int tcp show global | Select-String 'Auto-Tuning') -replace '.*:\\s*','').Trim(); " +
-                   "$x.wfd=((Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'Microsoft Wi-Fi Direct Virtual Adapter*' } | ForEach-Object { [string]$_.AdminStatus }) -join ','); " +
+                   "$x.wfd=((Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'Microsoft Wi-Fi Direct Virtual Adapter*' } | ForEach-Object { $_.InterfaceDescription + '=' + [string]$_.AdminStatus }) -join '|'); " +
                    "$x.qos=@(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AX210_WatchClaude_*' -and $_.Name -ne 'AX210_WatchClaude_UploadCap' }).Count; " +
                    "$x.Keys | ForEach-Object { $_ + '=' + $x[$_] }", 60, out so, out se);
             var kv = (so ?? "").Split('\n').Select(l => l.Trim()).Where(l => l.Contains("=")).ToDictionary(l => l.Substring(0, l.IndexOf('=')), l => l.Substring(l.IndexOf('=') + 1));
@@ -606,8 +740,9 @@ namespace AX210WatchClaude
             R(K("wifipower") == "0x00000000" ? "OK" : "WARN", "Wi-Fi power saving", K("wifipower") == "0x00000000" ? "maximum performance" : "not at maximum performance (" + K("wifipower") + ")");
             R(K("aspm") == "0x00000000" ? "OK" : "WARN", "PCIe power saving", K("aspm") == "0x00000000" ? "off" : "on (" + K("aspm") + ")");
             R(K("autotune").StartsWith("normal", StringComparison.OrdinalIgnoreCase) ? "OK" : "WARN", "TCP auto-tuning", K("autotune") == "" ? "unknown" : K("autotune"));
-            R("INFO", "Wi-Fi Direct", K("wfd") == "" ? "not present" : K("wfd").Replace("Up", "on").Replace("Down", "paused") + (Cfg.SuspendWifiDirectWhileGaming ? " (paused automatically during games)" : ""));
-            R(LowLatencyState.Contains("background scan off") && LowLatencyState.Contains("streaming mode on") ? "OK" : "WARN", "Low-latency mode", LowLatencyState == "" ? "not set" : LowLatencyState);
+            List<string> wfdHeld; lock (StLock) wfdHeld = St.WifiDirectDisabled.ToList();
+            R("INFO", "Wi-Fi Direct", WifiDirectRow(K("wfd"), wfdHeld, WifiDirectOffWanted, Cfg.SuspendWifiDirectWhileGaming));
+            R(LowLatencyState.Contains("background scan off") && LowLatencyState.Contains("streaming mode on") ? "OK" : Paused || !Cfg.AutoActions ? "INFO" : "WARN", "Low-latency mode", LowLatencyState == "" ? "not set" : LowLatencyState);
             var drift = ProfileDrift(St.CurrentMode); R(drift.Count == 0 ? "OK" : "WARN", "Adapter settings", drift.Count == 0 ? "optimized profile in place (" + Profiles.Name(St.CurrentMode) + ")" : "drifted: " + string.Join(", ", drift));
             int q; int.TryParse(K("qos"), out q); R(!Cfg.QosTagGame || q > 0 ? "OK" : "WARN", "Game traffic priority", Cfg.QosTagGame ? q + " rules (UDP only)" : "off");
 
@@ -617,6 +752,9 @@ namespace AX210WatchClaude
             var dnsCur = DnsTools.Current(); double dq = dnsCur.Count > 0 ? DnsTools.QueryMs(dnsCur[0], "www.google.com", 1500) : -1;
             R(dq >= 0 && dq < 60 ? "OK" : "WARN", "DNS", (dnsCur.Count == 0 ? "none" : string.Join(", ", dnsCur.Take(2))) + (dq >= 0 ? string.Format(" — {0:0} ms lookup", dq) : " — not answering"));
             CheckUdp(false); R(UdpInUse < Cfg.UdpWarnThreshold ? "OK" : "WARN", "Network ports (UDP)", UdpInUse + " in use" + (UdpTop != "" ? " · " + UdpTop : ""));
+            { double dpcT, dpcS; int dpcN;   // driver CPU time (DPCs and interrupts) on the busiest processor
+              if (DpcSummary(out dpcT, out dpcS, out dpcN)) R(DpcSuspect ? "WARN" : "OK", "Driver CPU time", string.Format("busiest core {0:0.#}% in drivers typically", dpcT) + (dpcN > 0 ? string.Format(" · {0:0.#}% around {1} stall{2}", dpcS, dpcN, dpcN == 1 ? "" : "s") : "") + (DpcSuspect ? " · a driver holding the processor may be causing the stalls; run the Driver latency test during the lag to see which one" : ""));
+              else R("INFO", "Driver CPU time", "still measuring (a few minutes after start)"); }
             CheckTcp(); R(TcpLow ? "WARN" : "OK", "Network ports (TCP)", TcpInUse + " in use" + (TcpTop != "" ? " · " + TcpTop : "") + (TcpClosing > 0 ? " · " + TcpClosing + " just closed" : ""));
             DateTime pe; string pet; lock (StLock) { pe = St.LastPortExhaustion; pet = St.LastPortExhaustionText; }
             if (pe > DateTime.UtcNow.AddDays(-30)) R("WARN", "Ports ran out", pe.ToLocalTime().ToString("MMM d HH:mm") + " — " + pet);
